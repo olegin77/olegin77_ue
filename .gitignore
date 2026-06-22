@@ -24,3 +24,11 @@
 # OS noise
 Thumbs.db
 .DS_Store
+
+# Python venv / caches
+**/.venv/
+**/__pycache__/
+*.pyc
+# UE sample-project build
+**/MCPGameProject/Binaries/
+**/MCPGameProject/Intermediate/

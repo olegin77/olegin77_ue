@@ -37,10 +37,22 @@ renders the server-driven crowd (ISM + LOD tiers), and drives the local player s
 Studio output: project status, tooling research, the MapForOleg landscape-crash root-cause writeup,
 output/AAA-optimization notes, and the quality audit.
 
+### `Plugins/UnrealMCP/` — the editor MCP plugin (our setup)
+The Unreal MCP plugin source we wired up so Claude can drive the live editor over `http://localhost:8000/mcp`
+(`list_toolsets` → `describe_toolset` → `call_tool`). Drop it in your project's `Plugins/`.
+
+### `tools/` — everything we installed/set up (not part of the stock project)
+- **`unreal-mcp/`** — MCP reference docs + `mcp.json` registration for the `unreal` MCP server.
+- **`mcp.ps1`** — helper to drive the editor MCP by direct HTTP from PowerShell (init → tools/call).
+- **`Fixup-Redirector-Unreal/`** (MIT) — headless `fixup.py` to repair ObjectRedirectors (run via `-run=pythonscript`).
+- **`ProjectCleaner/`** (MIT) — unused-asset cleanup plugin, ported to UE 5.8.
+
 ## How to use the studio
-1. Open this folder (or your UE project with `.claude/` copied in) in Claude Code.
-2. The `CLAUDE.md` + agents + skills load automatically. Delegate work to role agents; pull `ue-*` skills.
-3. Drive the live UE editor via the native Epic **Unreal MCP** plugin (see `.agents/ue-project-context.md`).
+1. Open this folder (or your UE project with `.claude/` copied in) in Claude Code — agents/skills/rules/hooks load from `CLAUDE.md`.
+2. Copy `Plugins/UnrealMCP` into your UE project's `Plugins/`, enable it, and register the `unreal` MCP server
+   (see `tools/unreal-mcp/mcp.json`). The editor then serves MCP on `:8000` and Claude can drive it.
+3. Delegate work to role agents; pull `ue-*` skills. Drive the editor via MCP; run headless asset ops via
+   `-run=pythonscript -nullrhi` (see the `wairld-studio-tools` skill).
 
 ## License / scope
 Studio configuration and the WairldServer/WairldNet source are the author's own work. See `NOTICE.md` for
