@@ -1,0 +1,7 @@
+[clientpredgns] -> 127.0.0.1:7778 | predict+reconcile 6s
+[clientpredgns] sent=32 acked=31 unacked=1 reconciles=31 avgErr=19.34 cm
+[clientpredgns] sent=63 acked=62 unacked=1 reconciles=62 avgErr=18.01 cm
+[clientpredgns] sent=94 acked=93 unacked=1 reconciles=93 avgErr=17.56 cm
+[clientpredgns] sent=125 acked=124 unacked=1 reconciles=124 avgErr=17.33 cm
+[clientpredgns] sent=156 acked=155 unacked=1 reconciles=155 avgErr=17.20 cm
+[clientpredgns] === RESULTS === sent=182 acked=181 reconciles=181 avgErr=17.13 cm maxErr=49.99 cm VERDICT=PASS

@@ -1,0 +1,1 @@
+[0,1] reals=5001 ghostsRecv=539517 ghostsSent=551506 migSent=127 migRecv=128 bytesSent=8836108 bytesRecv=8644248 sim=0.090ms ticks=303

@@ -1,0 +1,3 @@
+WairldServer GNS :7780 | 3000 entities @30Hz for 9s
+[gns] client connected (1 total)
+[gns] server done: 248 snapshots, 291.8 KB to 1 client(s)

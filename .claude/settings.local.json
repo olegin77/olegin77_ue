@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(claude mcp *)",
+      "Read(//c/Users/ROG/**)",
+      "Bash(uv --version)",
+      "Bash(find /d -maxdepth 3 -name \"*.uproject\")",
+      "Bash(py --version)",
+      "Bash(where python *)",
+      "Bash(netstat -ano)",
+      "Bash(tasklist)",
+      "Bash(grep -E \" 27468$\")",
+      "Read(//d/SW/Economy/SimCut43/**)",
+      "Read(//d/SW/Economy/SimCut43/Plugins/**)",
+      "PowerShell(Get-CimInstance Win32_Process -Filter \"ProcessId=27468\")",
+      "Bash(git --version)",
+      "Bash(python -c \"import sys;print\\(sys.executable, sys.version\\)\")",
+      "Read(//d/Games/UE_5.8/Engine/Build/BatchFiles/**)",
+      "Bash(rm -rf unreal-mcp)",
+      "Bash(git clone *)",
+      "Bash('C:\\\\Users\\\\ROG/.local/bin/uv.exe' sync *)",
+      "Bash('C:\\\\Users\\\\ROG/.local/bin/uv.exe' python *)",
+      "Bash('C:\\\\Users\\\\ROG/.local/bin/uv.exe' run *)"
+    ]
+  }
+}

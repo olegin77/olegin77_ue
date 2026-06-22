@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "WairldNet",
+	"Description": "UE5.8 client for the WairldServer headless authoritative sim — receives AOI-filtered binary snapshots over UDP and visualizes server-driven entities.",
+	"Category": "Networking",
+	"CreatedBy": "WAIRLD",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "WairldNet",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

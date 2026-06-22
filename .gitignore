@@ -1,0 +1,26 @@
+# Build artifacts
+**/obj/
+**/build/
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/.vs/
+**/DerivedDataCache/
+
+# Binaries (third-party runtimes / compiled output are not redistributed here)
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.so
+*.dylib
+
+# Package manager / vendored build output
+**/vcpkg_installed/
+
+# OS noise
+Thumbs.db
+.DS_Store

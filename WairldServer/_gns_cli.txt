@@ -1,0 +1,2 @@
+client GNS -> 127.0.0.1:7780, receiving 6s
+client GNS done: 181 snapshot msgs, 213.2 KB, ~291 kbps

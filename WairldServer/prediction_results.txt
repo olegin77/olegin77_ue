@@ -1,0 +1,9 @@
+inputs_sent=243
+inputs_acked=242
+reconciles=242
+reconciles_per_sec=30.3
+max_unacked=3
+avg_err_cm=16.7370
+max_err_cm=33.2917
+error_samples=242
+verdict=PASS

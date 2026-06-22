@@ -1,0 +1,14 @@
+[serverpred] listening on :7778 for 12 s
+[serverpred] client connected -> netId=1
+[serverpred] lastSeq=30 inputsApplied=30 pos=(40.1,330.2)
+[serverpred] lastSeq=90 inputsApplied=90 pos=(84.6,314.8)
+[serverpred] lastSeq=120 inputsApplied=120 pos=(-88.1,30.5)
+[serverpred] lastSeq=150 inputsApplied=150 pos=(123.0,287.6)
+[serverpred] lastSeq=180 inputsApplied=180 pos=(-122.2,62.8)
+[serverpred] lastSeq=210 inputsApplied=210 pos=(152.2,250.8)
+[serverpred] lastSeq=210 inputsApplied=210 pos=(152.2,250.8)
+[serverpred] lastSeq=240 inputsApplied=240 pos=(-146.0,103.4)
+[serverpred] lastSeq=270 inputsApplied=270 pos=(170.0,207.2)
+[serverpred] lastSeq=300 inputsApplied=300 pos=(-157.5,149.1)
+[serverpred] lastSeq=300 inputsApplied=300 pos=(-157.5,149.1)
+[serverpred] done: 303 inputs applied from 1 client(s)
