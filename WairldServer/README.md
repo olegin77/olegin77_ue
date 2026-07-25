@@ -56,6 +56,18 @@ runs a 0.7 s **drain phase** (pump channels, no new sends) so in-flight migratio
 Measured 2x2 / 20k, two runs: **ownership 20000/20000 (was 19997)**, and cluster-wide **migSent == migRecv
 == 458** exactly — every hand-off delivered exactly once, zero loss.
 
+## P2 Multiplayer visibility (2026-07-08) — IMPLEMENTED & 2-client-verified
+serverpred now relays every client's SELF-REPORTED UE world transform to all other clients, so real players see
+each other with full customization and true locomotion:
+- `MSG_MYPOS  0x13` client→server (10 Hz): `[u8][f32 x][f32 y][f32 z][f32 yaw][u32 charId]` (21 B; 17 B legacy ok).
+  Raw UE coordinates — no server↔UE mapping needed for rendering. `charId` = GLOBAL auth character id.
+- `MSG_PLAYERS 0x12` server→each client (10 Hz): `[u8][u8 count][{u32 netId, f32 x,y,z, f32 yaw, u32 charId}*]`
+  (24 B/entry, cap 50) — all OTHER clients. **Ghost guard:** clients silent >150 ticks (5 s) excluded.
+- Appearance: the UE client fetches `POST /character/getpublic {id}` from WairldAuthServer (cosmetics are public;
+  auth server now enforces globally-unique char ids + single-active-session-per-account), dresses the remote
+  proxy through the CharacterCustomizer pipeline, and drives it via CharacterMovement (real walk animation).
+Verified: two headless clients each logged appeared → blob received → dressed ("fully dressed"), dev AND packaged.
+
 ## Owned-player prediction + reconciliation — IMPLEMENTED & validated
 `WairldServer serverpred <sec>` (authoritative, port 7778) + `WairldServer clientpred <host> <sec>` — the
 Quake-style client predicts the local player from input, the server is authoritative, the client reconciles

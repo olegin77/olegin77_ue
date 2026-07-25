@@ -17,16 +17,39 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(entt)
 
+# Recast/Detour — the industry-standard navmesh + pathfinding library (ZLib). ADOPTED (not hand-rolled) for
+# server-side NPC/crowd navigation. github.com/recastnavigation/recastnavigation
+set(RECASTNAVIGATION_DEMO      OFF CACHE BOOL "" FORCE)
+set(RECASTNAVIGATION_TESTS     OFF CACHE BOOL "" FORCE)
+set(RECASTNAVIGATION_EXAMPLES  OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  recastnavigation
+  GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git
+  GIT_TAG v1.6.0
+)
+FetchContent_MakeAvailable(recastnavigation)
+
 add_executable(WairldServer
   src/main.cpp
 )
 target_include_directories(WairldServer PRIVATE src)
-target_link_libraries(WairldServer PRIVATE EnTT::EnTT)
+target_link_libraries(WairldServer PRIVATE EnTT::EnTT RecastNavigation::Recast RecastNavigation::Detour RecastNavigation::DetourCrowd)
 
 if (MSVC)
   target_compile_options(WairldServer PRIVATE /O2 /W3)
 else()
   target_compile_options(WairldServer PRIVATE -O2 -Wall)
+endif()
+
+# udpsim — standalone bidirectional UDP lag/jitter/loss proxy (P-vehicle-1 test tooling, DESIGN.md §6).
+# No EnTT/Recast dependency: a self-contained winsock proxy, independent of the WairldServer target.
+add_executable(udpsim
+  tools/udpsim.cpp
+)
+if (MSVC)
+  target_compile_options(udpsim PRIVATE /O2 /W3)
+else()
+  target_compile_options(udpsim PRIVATE -O2 -Wall)
 endif()
 
 # --- Next phase (commented until vendored/built) ---

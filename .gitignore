@@ -32,3 +32,6 @@ Thumbs.db
 # UE sample-project build
 **/MCPGameProject/Binaries/
 **/MCPGameProject/Intermediate/
+
+# Hook-generated runtime logs (machine-local, not studio config)
+production/session-logs/agent-audit.log

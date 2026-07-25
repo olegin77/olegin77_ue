@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h> // SIO_UDP_CONNRESET
 #pragma comment(lib, "ws2_32.lib")
 #include <cstdint>
 #include <cstring>
@@ -36,6 +37,16 @@ public:
         sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = INADDR_ANY; a.sin_port = htons(bindPort);
         if (::bind(Sock, (sockaddr*)&a, sizeof(a)) == SOCKET_ERROR) return false;
         u_long nb = 1; ::ioctlsocket(Sock, FIONBIO, &nb); // non-blocking
+        // Windows-only quirk (MS KB 263823): once ANY peer we sent to has no listener anymore (its process
+        // exited but stayed registered -- e.g. a bot that disconnected), the loopback ICMP "port unreachable"
+        // that comes back marks this UNCONNECTED UDP socket with a pending WSAECONNRESET. The NEXT recvfrom()
+        // then fails with 10054 instead of returning whatever is really queued, and RecvFrom() below treats
+        // any error the same as "queue empty" -- silently truncating that tick's drain. Once one dead peer is
+        // resent-to every tick, this repeats forever and starves brand-new senders (their rare HELLOs keep
+        // landing on a reset tick) while an already-registered high-rate sender still gets through on
+        // whichever ticks dodge it. Disable the legacy reset-on-unconnected-socket behavior outright.
+        BOOL bNewBehavior = FALSE; DWORD bytesRet = 0;
+        ::WSAIoctl(Sock, SIO_UDP_CONNRESET, &bNewBehavior, sizeof(bNewBehavior), nullptr, 0, &bytesRet, nullptr, nullptr);
         return true;
     }
     void Close() { if (Sock != INVALID_SOCKET) { ::closesocket(Sock); Sock = INVALID_SOCKET; } }

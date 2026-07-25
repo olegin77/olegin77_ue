@@ -9,6 +9,11 @@
 #include <entt/entt.hpp>
 #include "Components.h"
 #include "AOIGrid.h"
+#include "Combat.h"
+#include "Match.h"
+#include "Race.h"
+#include "Nav.h"
+#include "Crowd.h"
 #include "Protocol.h"
 #include "SnapshotWriter.h"
 
@@ -27,6 +32,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -1034,6 +1040,13 @@ static int RunShardCluster(int cellsPerAxis, int entitiesPerCell, int durSec) {
 
 static constexpr uint8_t MSG_INPUT        = 0x10;
 static constexpr uint8_t MSG_PLAYER_STATE = 0x11;
+// P2 multiplayer visibility (see PredClient):
+//   MSG_PLAYERS 0x12  server->client: [u8][u8 count][{u32 netId, f32 x,y,z, f32 yaw, u32 charId} * count] (2+24*N)
+//   MSG_MYPOS   0x13  client->server: [u8][f32 x][f32 y][f32 z][f32 yaw][u32 charId]                       21 B
+//   charId = the GLOBAL auth-server character id; receiving clients use it to fetch/dress the remote player's
+//   real appearance (/character/getpublic). 17-byte legacy MSG_MYPOS (no charId) still accepted (charId=0).
+static constexpr uint8_t MSG_PLAYERS      = 0x12;
+static constexpr uint8_t MSG_MYPOS        = 0x13;
 static constexpr uint16_t PRED_PORT       = 7778;
 static constexpr float    PLAYER_SPEED    = 500.f;  // cm/s (~5 m/s walk speed)
 static constexpr int      INPUT_RING      = 128;    // max unacked inputs buffered
@@ -1081,6 +1094,355 @@ static void DecodePlayerState(const uint8_t* buf, uint32_t& lastSeq, uint32_t& q
     std::memcpy(&qz,      buf + off, 4); off += 4;
 }
 
+// --- Combat wire messages (P-combat-1). Little-endian memcpy, same discipline as MSG_INPUT. ---
+static constexpr uint8_t MSG_FIRE   = 0x20; // client -> server: a shot
+static constexpr uint8_t MSG_HIT    = 0x21; // server -> shooter (+AOI): confirm/deny + impact
+static constexpr uint8_t MSG_HEALTH = 0x22; // server -> AOI: authoritative health change / death
+
+// MSG_FIRE: [u8][u32 seq][u32 fireTick][f32 ox,oy,oz][f32 dx,dy,dz][u16 weapon] = 31 B
+static int EncodeFire(uint8_t* b, uint32_t seq, uint32_t fireTick, const wairld::Vec3& o, const wairld::Vec3& d, uint16_t w) {
+    int off = 0; b[off++] = MSG_FIRE;
+    std::memcpy(b+off,&seq,4); off+=4; std::memcpy(b+off,&fireTick,4); off+=4;
+    std::memcpy(b+off,&o.x,4); off+=4; std::memcpy(b+off,&o.y,4); off+=4; std::memcpy(b+off,&o.z,4); off+=4;
+    std::memcpy(b+off,&d.x,4); off+=4; std::memcpy(b+off,&d.y,4); off+=4; std::memcpy(b+off,&d.z,4); off+=4;
+    std::memcpy(b+off,&w,2); off+=2; return off; // 31
+}
+static void DecodeFire(const uint8_t* b, uint32_t& seq, uint32_t& fireTick, wairld::Vec3& o, wairld::Vec3& d, uint16_t& w) {
+    int off = 1;
+    std::memcpy(&seq,b+off,4); off+=4; std::memcpy(&fireTick,b+off,4); off+=4;
+    std::memcpy(&o.x,b+off,4); off+=4; std::memcpy(&o.y,b+off,4); off+=4; std::memcpy(&o.z,b+off,4); off+=4;
+    std::memcpy(&d.x,b+off,4); off+=4; std::memcpy(&d.y,b+off,4); off+=4; std::memcpy(&d.z,b+off,4); off+=4;
+    std::memcpy(&w,b+off,2); off+=2;
+}
+// MSG_HIT: [u8][u32 shooter][u32 target][f32 ix,iy,iz][u8 kind] = 22 B (target==0 -> miss)
+static int EncodeHit(uint8_t* b, uint32_t shooter, uint32_t target, const wairld::Vec3& imp, uint8_t kind) {
+    int off = 0; b[off++] = MSG_HIT;
+    std::memcpy(b+off,&shooter,4); off+=4; std::memcpy(b+off,&target,4); off+=4;
+    std::memcpy(b+off,&imp.x,4); off+=4; std::memcpy(b+off,&imp.y,4); off+=4; std::memcpy(b+off,&imp.z,4); off+=4;
+    b[off++] = kind; return off; // 22
+}
+// MSG_HEALTH: [u8][u32 netId][f32 hp][u8 alive][u32 killer] = 14 B
+static int EncodeHealth(uint8_t* b, uint32_t netId, float hp, uint8_t alive, uint32_t killer) {
+    int off = 0; b[off++] = MSG_HEALTH;
+    std::memcpy(b+off,&netId,4); off+=4; std::memcpy(b+off,&hp,4); off+=4;
+    b[off++] = alive; std::memcpy(b+off,&killer,4); off+=4; return off; // 14
+}
+
+// MSG_WELCOME: [u8][u32 netId] = 5 B — server tells a freshly-connected client its own netId (so it knows which
+// MSG_HEALTH/MSG_SCORE is "us"). Needed by the UE client combat integration (see _UE_CLIENT_COMBAT_SPEC.md).
+static constexpr uint8_t MSG_WELCOME = 0x23;
+static int EncodeWelcome(uint8_t* b, uint32_t netId) { int off = 0; b[off++] = MSG_WELCOME; std::memcpy(b+off,&netId,4); off+=4; return off; }
+
+// --- Game-mode wire messages (P-mode-1). ---
+static constexpr uint8_t MSG_MATCH = 0x30; // server -> all: [u8 phase][f32 timeLeft][u32 winner]
+static constexpr uint8_t MSG_SCORE = 0x31; // server -> all: [u32 netId][u32 frags][u32 deaths]
+static constexpr uint8_t MSG_SPAWN = 0x32; // server -> all: [u32 netId][f32 x][f32 y][f32 z][f32 yaw]
+static int EncodeMatch(uint8_t* b, uint8_t phase, float timeLeft, uint32_t winner) {
+    int off = 0; b[off++] = MSG_MATCH; b[off++] = phase;
+    std::memcpy(b+off,&timeLeft,4); off+=4; std::memcpy(b+off,&winner,4); off+=4; return off; // 10
+}
+static int EncodeScore(uint8_t* b, uint32_t netId, uint32_t frags, uint32_t deaths) {
+    int off = 0; b[off++] = MSG_SCORE;
+    std::memcpy(b+off,&netId,4); off+=4; std::memcpy(b+off,&frags,4); off+=4; std::memcpy(b+off,&deaths,4); off+=4; return off; // 13
+}
+// --- Race wire messages (P-race-2). ---
+static constexpr uint8_t MSG_LAP    = 0x41; // server -> all: [u32 netId][u32 lap][u32 nextCP]
+static constexpr uint8_t MSG_FINISH = 0x42; // server -> all: [u32 netId][f32 finishTime][u32 place]
+static int EncodeLap(uint8_t* b, uint32_t netId, uint32_t lap, uint32_t nextCP) {
+    int off = 0; b[off++] = MSG_LAP; std::memcpy(b+off,&netId,4); off+=4; std::memcpy(b+off,&lap,4); off+=4; std::memcpy(b+off,&nextCP,4); off+=4; return off; }
+static int EncodeFinish(uint8_t* b, uint32_t netId, float ft, uint32_t place) {
+    int off = 0; b[off++] = MSG_FINISH; std::memcpy(b+off,&netId,4); off+=4; std::memcpy(b+off,&ft,4); off+=4; std::memcpy(b+off,&place,4); off+=4; return off; }
+
+// --- Vehicle wire messages (P-vehicle-1). Relay-arbitrated ownership, owner-authoritative client
+// physics -- the relay never simulates a vehicle, it only arbitrates who may drive it, plausibility-
+// clamps the incoming state, and relays verbatim. See DESIGN.md §4.1/§4.2. ---
+static constexpr uint8_t MSG_VEH_SPAWN   = 0x50; // server -> client(s): spawn/refresh a vehicle (variable length)
+static constexpr uint8_t MSG_VEH_STATE   = 0x51; // client -> server -> other clients: 20 Hz owner state, 62 B
+static constexpr uint8_t MSG_VEH_CLAIM   = 0x52; // client -> server: [u8][u32 vehId][u32 charId] = 9 B
+static constexpr uint8_t MSG_VEH_GRANT   = 0x53; // server -> all: [u8][u32 vehId][u32 ownerCharId] = 9 B (0 = released)
+static constexpr uint8_t MSG_VEH_DENY    = 0x54; // server -> requester: [u8][u32 vehId][u32 currentOwner] = 9 B
+static constexpr uint8_t MSG_VEH_RELEASE = 0x55; // client -> server: same 62 B layout as MSG_VEH_STATE
+
+static constexpr float VEH_SPAWN_PERIOD_S  = 2.0f;    // self-heal MSG_VEH_SPAWN broadcast period (0.5 Hz)
+static constexpr float VEH_MAX_SPEED       = 7000.f;  // cm/s, plausibility clamp
+static constexpr float VEH_WORLD_BOUND     = 1048576.f; // cm, matches wairld::proto::WORLD_MIN/MAX
+static constexpr float VEH_OWNER_TIMEOUT_S = 3.0f;    // no MSG_VEH_STATE from the owner -> auto-release
+static constexpr int   VEH_MAX_VIOLATIONS  = 10;      // repeated plausibility violations -> force-release
+
+// MSG_VEH_STATE / MSG_VEH_RELEASE body (type byte differs, layout identical):
+// [u8][u32 vehId][u32 ownerCharId][f32 senderTime][f32 px,py,pz][f32 rotPitch,rotYaw,rotRoll]
+// [f32 vx,vy,vz][f32 avx,avy,avz][u8 flags(bit0=atRest)] = 62 B
+static constexpr int VEH_STATE_WIRE_SIZE = 62;
+struct VehStateWire {
+    uint32_t vehId = 0, ownerCharId = 0;
+    float senderTime = 0.f;
+    float px = 0.f, py = 0.f, pz = 0.f;
+    float rotPitch = 0.f, rotYaw = 0.f, rotRoll = 0.f;
+    float vx = 0.f, vy = 0.f, vz = 0.f;
+    float avx = 0.f, avy = 0.f, avz = 0.f;
+    uint8_t flags = 0;
+};
+static int EncodeVehState(uint8_t type, uint8_t* b, const VehStateWire& s) {
+    int off = 0; b[off++] = type;
+    std::memcpy(b+off,&s.vehId,4); off+=4; std::memcpy(b+off,&s.ownerCharId,4); off+=4;
+    std::memcpy(b+off,&s.senderTime,4); off+=4;
+    std::memcpy(b+off,&s.px,4); off+=4; std::memcpy(b+off,&s.py,4); off+=4; std::memcpy(b+off,&s.pz,4); off+=4;
+    std::memcpy(b+off,&s.rotPitch,4); off+=4; std::memcpy(b+off,&s.rotYaw,4); off+=4; std::memcpy(b+off,&s.rotRoll,4); off+=4;
+    std::memcpy(b+off,&s.vx,4); off+=4; std::memcpy(b+off,&s.vy,4); off+=4; std::memcpy(b+off,&s.vz,4); off+=4;
+    std::memcpy(b+off,&s.avx,4); off+=4; std::memcpy(b+off,&s.avy,4); off+=4; std::memcpy(b+off,&s.avz,4); off+=4;
+    b[off++] = s.flags; return off; // 62
+}
+static void DecodeVehState(const uint8_t* b, VehStateWire& s) {
+    int off = 1;
+    std::memcpy(&s.vehId,b+off,4); off+=4; std::memcpy(&s.ownerCharId,b+off,4); off+=4;
+    std::memcpy(&s.senderTime,b+off,4); off+=4;
+    std::memcpy(&s.px,b+off,4); off+=4; std::memcpy(&s.py,b+off,4); off+=4; std::memcpy(&s.pz,b+off,4); off+=4;
+    std::memcpy(&s.rotPitch,b+off,4); off+=4; std::memcpy(&s.rotYaw,b+off,4); off+=4; std::memcpy(&s.rotRoll,b+off,4); off+=4;
+    std::memcpy(&s.vx,b+off,4); off+=4; std::memcpy(&s.vy,b+off,4); off+=4; std::memcpy(&s.vz,b+off,4); off+=4;
+    std::memcpy(&s.avx,b+off,4); off+=4; std::memcpy(&s.avy,b+off,4); off+=4; std::memcpy(&s.avz,b+off,4); off+=4;
+    std::memcpy(&s.flags,b+off,1);
+}
+// MSG_VEH_CLAIM: [u8][u32 vehId][u32 charId] = 9 B, client -> server.
+static void DecodeVehClaim(const uint8_t* b, uint32_t& vehId, uint32_t& charId) {
+    int off = 1; std::memcpy(&vehId,b+off,4); off+=4; std::memcpy(&charId,b+off,4); off+=4;
+}
+// MSG_VEH_GRANT: [u8][u32 vehId][u32 ownerCharId] = 9 B, server -> all (ownerCharId=0 => released).
+static int EncodeVehGrant(uint8_t* b, uint32_t vehId, uint32_t ownerCharId) {
+    int off = 0; b[off++] = MSG_VEH_GRANT;
+    std::memcpy(b+off,&vehId,4); off+=4; std::memcpy(b+off,&ownerCharId,4); off+=4; return off; // 9
+}
+// MSG_VEH_DENY: [u8][u32 vehId][u32 currentOwner] = 9 B, server -> requester only.
+static int EncodeVehDeny(uint8_t* b, uint32_t vehId, uint32_t currentOwner) {
+    int off = 0; b[off++] = MSG_VEH_DENY;
+    std::memcpy(b+off,&vehId,4); off+=4; std::memcpy(b+off,&currentOwner,4); off+=4; return off; // 9
+}
+// MSG_VEH_SPAWN: [u8][u32 vehId][u8 bpKeyLen][bpKey ASCII <=32B][f32 x,y,z,yawDeg][u32 ownerCharId][u8 atRest].
+// One vehicle per datagram (variable length, <=59 B).
+static int EncodeVehSpawn(uint8_t* b, uint32_t vehId, const char* bpKey, float x, float y, float z, float yawDeg,
+                           uint32_t ownerCharId, bool atRest) {
+    int off = 0; b[off++] = MSG_VEH_SPAWN;
+    std::memcpy(b+off,&vehId,4); off+=4;
+    uint8_t len = (uint8_t)std::strlen(bpKey); if (len > 32) len = 32;
+    b[off++] = len;
+    std::memcpy(b+off, bpKey, len); off += len;
+    std::memcpy(b+off,&x,4); off+=4; std::memcpy(b+off,&y,4); off+=4; std::memcpy(b+off,&z,4); off+=4; std::memcpy(b+off,&yawDeg,4); off+=4;
+    std::memcpy(b+off,&ownerCharId,4); off+=4;
+    b[off++] = atRest ? 1 : 0;
+    return off; // <= 59
+}
+static bool DecodeVehSpawn(const uint8_t* b, int n, uint32_t& vehId, char bpKeyOut[33], float& x, float& y, float& z,
+                            float& yawDeg, uint32_t& ownerCharId, bool& atRest) {
+    if (n < 1 + 4 + 1) return false;
+    int off = 1; std::memcpy(&vehId,b+off,4); off+=4;
+    uint8_t len = b[off++]; if (len > 32) len = 32;
+    if (n < off + (int)len + 4*4 + 4 + 1) return false;
+    std::memcpy(bpKeyOut, b+off, len); bpKeyOut[len] = '\0'; off += len;
+    std::memcpy(&x,b+off,4); off+=4; std::memcpy(&y,b+off,4); off+=4; std::memcpy(&z,b+off,4); off+=4; std::memcpy(&yawDeg,b+off,4); off+=4;
+    std::memcpy(&ownerCharId,b+off,4); off+=4;
+    atRest = b[off] != 0;
+    return true;
+}
+
+// Server-side vehicle registry entry: one per line in vehicles.cfg. No physics here -- the relay only
+// stores the last state it validated from the owner (or the rest state after a release/timeout).
+struct VehicleReg {
+    uint32_t vehId = 0;
+    char bpKey[33] = {0};                     // NUL-terminated, <=32 ASCII chars on the wire
+    float spawnX = 0.f, spawnY = 0.f, spawnZ = 0.f, spawnYaw = 0.f; // from vehicles.cfg
+    uint32_t ownerCharId = 0;                 // 0 = unowned
+    wairld::net::Endpoint ownerAddr{};         // valid only while ownerCharId != 0
+    VehStateWire lastState{};
+    bool hasState = false;
+    bool atRest = true;
+    double lastStateAtSec = 0.0;              // serverTime of the last accepted 0x51/0x55 (or of grant) -- drives the 3 s owner-timeout
+    int violations = 0;
+};
+
+// Pose to report on MSG_VEH_SPAWN: the stored last/rest state if we have one, else the vehicles.cfg
+// spawn pose (a vehicle that has moved must never regress to showing its original spawn pose again).
+static void VehCurrentPose(const VehicleReg& v, float& x, float& y, float& z, float& yawDeg) {
+    if (v.hasState) { x = v.lastState.px; y = v.lastState.py; z = v.lastState.pz; yawDeg = v.lastState.rotYaw; }
+    else            { x = v.spawnX;       y = v.spawnY;       z = v.spawnZ;       yawDeg = v.spawnYaw; }
+}
+
+// Loads vehicles.cfg next to the exe (relative to CWD -- same convention as this project's other
+// relative-path artifacts, e.g. combat_results.txt). Lines: `vehId|bpKey|x|y|z|yaw`; blank lines and
+// lines starting with '#' are skipped. Missing file -> seed 3 demo defaults + warn (per spec). `logTag`
+// is just the printf prefix -- RunServerPred and RunRaceServer (P-race-groundwork) both call this.
+static void LoadVehicleConfig(std::vector<VehicleReg>& out, const char* logTag = "[serverpred]") {
+    FILE* f = std::fopen("vehicles.cfg", "r");
+    if (!f) {
+        std::printf("%s WARNING: vehicles.cfg not found next to the exe -- seeding 3 default vehicles\n", logTag);
+        struct Def { uint32_t id; float x, y, z, yaw; };
+        static const Def defs[3] = { {1, 0.f,0.f,300.f,0.f}, {2, 800.f,0.f,300.f,90.f}, {3, 1600.f,0.f,300.f,180.f} };
+        for (const auto& d : defs) {
+            VehicleReg v{};
+            v.vehId = d.id;
+            std::snprintf(v.bpKey, sizeof(v.bpKey), "hatchback");
+            v.spawnX = d.x; v.spawnY = d.y; v.spawnZ = d.z; v.spawnYaw = d.yaw;
+            out.push_back(v);
+        }
+        return;
+    }
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || line[0] == '\0') continue;
+        char* tok = std::strtok(line, "|");
+        if (!tok) continue;
+        VehicleReg v{};
+        v.vehId = (uint32_t)std::atoi(tok);
+        tok = std::strtok(nullptr, "|");     if (!tok) continue; std::snprintf(v.bpKey, sizeof(v.bpKey), "%s", tok);
+        tok = std::strtok(nullptr, "|");     if (!tok) continue; v.spawnX   = (float)std::atof(tok);
+        tok = std::strtok(nullptr, "|");     if (!tok) continue; v.spawnY   = (float)std::atof(tok);
+        tok = std::strtok(nullptr, "|");     if (!tok) continue; v.spawnZ   = (float)std::atof(tok);
+        tok = std::strtok(nullptr, "|\r\n"); if (!tok) continue; v.spawnYaw = (float)std::atof(tok);
+        out.push_back(v);
+    }
+    std::fclose(f);
+    std::printf("%s loaded %zu vehicle(s) from vehicles.cfg\n", logTag, out.size());
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle relay helpers (P-race-groundwork): the 0x50-0x55 handling below was originally inline in
+// RunServerPred only; RunRaceServer needs the IDENTICAL registry + wire behavior so a race instance can
+// carry vehicles too (DESIGN.md §4.5 lists "race-instance port switching" as the only non-goal -- vehicle
+// support in a race loop is in scope for this pass). Extracted as free functions, templated on the
+// enclosing client-list type (PredClient vs RC) since both simply expose `.ep`/`.netId`/`.charId` --
+// no shared base class needed, matches this file's existing duck-typed/template-heavy style.
+// ---------------------------------------------------------------------------
+static VehicleReg* VehFind(std::vector<VehicleReg>& vehicles, uint32_t vehId) {
+    for (auto& v : vehicles) if (v.vehId == vehId) return &v;
+    return nullptr;
+}
+
+static void VehSendSpawn(wairld::net::UdpSocket& sock, const VehicleReg& v, const wairld::net::Endpoint& to) {
+    float x, y, z, yawDeg; VehCurrentPose(v, x, y, z, yawDeg);
+    uint8_t vb[64]; int vn = EncodeVehSpawn(vb, v.vehId, v.bpKey, x, y, z, yawDeg, v.ownerCharId, v.atRest);
+    sock.SendTo(to, vb, vn);
+}
+template <typename ClientT>
+static void VehBroadcastSpawn(wairld::net::UdpSocket& sock, const VehicleReg& v, std::vector<ClientT>& clients) {
+    for (auto& c : clients) VehSendSpawn(sock, v, c.ep);
+}
+
+// MSG_VEH_CLAIM: relay is the single arbiter; recv-drain runs on one thread, so datagram arrival order IS
+// a deterministic total order -- "first processed" = "first come" (DESIGN.md "Simultaneous conflicting
+// claims"). `logTag` is just the caller's printf prefix (e.g. "[serverpred]" / "[raceserver]").
+template <typename ClientT>
+static void VehHandleClaim(wairld::net::UdpSocket& sock, std::vector<VehicleReg>& vehicles, std::vector<ClientT>& clients,
+                            ClientT& pc, const uint8_t* rbuf, int n, double serverTime, const char* logTag) {
+    if (n < 9) return;
+    uint32_t reqVeh = 0, reqChar = 0;
+    DecodeVehClaim(rbuf, reqVeh, reqChar);
+    VehicleReg* v = VehFind(vehicles, reqVeh);
+    if (!v) return;
+    if (reqChar == 0) {
+        uint8_t db[9]; int dn = EncodeVehDeny(db, reqVeh, v->ownerCharId); sock.SendTo(pc.ep, db, dn);
+        std::printf("%s VEH_CLAIM veh=%u net=%u charId=0 -> DENY\n", logTag, reqVeh, pc.netId);
+        return;
+    }
+    pc.charId = reqChar; // identity: track addr->charId from CLAIM too, not just MSG_MYPOS
+    if (v->ownerCharId == 0 || v->ownerCharId == reqChar) {
+        // Grant (fresh claim) or idempotent re-grant to the same requester.
+        v->ownerCharId = reqChar; v->ownerAddr = pc.ep; v->violations = 0;
+        v->lastStateAtSec = serverTime; // grace period before the 3 s owner-timeout starts biting
+        v->hasState = false; // new ownership resets the delta-clamp baseline: the owner's first state is
+                             // accepted as-is (a summon legitimately teleports the car to the player)
+        uint8_t gb[9]; int gn = EncodeVehGrant(gb, reqVeh, reqChar);
+        for (auto& c2 : clients) sock.SendTo(c2.ep, gb, gn);
+        VehBroadcastSpawn(sock, *v, clients);
+        std::printf("%s VEH_CLAIM veh=%u net=%u charId=%u -> GRANT\n", logTag, reqVeh, pc.netId, reqChar);
+    } else {
+        uint8_t db[9]; int dn = EncodeVehDeny(db, reqVeh, v->ownerCharId); sock.SendTo(pc.ep, db, dn);
+        std::printf("%s VEH_CLAIM veh=%u net=%u charId=%u -> DENY (owned by %u)\n", logTag, reqVeh, pc.netId, reqChar, v->ownerCharId);
+    }
+}
+
+// MSG_VEH_STATE: validate sender==owner, plausibility-clamp, then relay verbatim to every OTHER client.
+// `st` must already be decoded by the caller (caller needs vehId from it to look up `v` before calling);
+// `rbuf`/`VEH_STATE_WIRE_SIZE` are forwarded verbatim so the wire bytes need no re-encode. Returns true (and
+// fills `outSt`) only when the packet was accepted, so callers can react to the vehicle's new position
+// (P-race-groundwork item 3: race mode drives checkpoints off this instead of MSG_INPUT for the owner).
+template <typename ClientT>
+static bool VehHandleState(wairld::net::UdpSocket& sock, std::vector<ClientT>& clients, ClientT& pc, VehicleReg& v,
+                            const VehStateWire& st, const uint8_t* rbuf, double serverTime, VehStateWire& outSt, const char* logTag) {
+    if (!(v.ownerCharId != 0 && v.ownerAddr == pc.ep && st.ownerCharId == v.ownerCharId)) return false;
+    bool ok = true;
+    const float speed = std::sqrt(st.vx * st.vx + st.vy * st.vy + st.vz * st.vz);
+    if (speed > VEH_MAX_SPEED) ok = false;
+    if (std::fabs(st.px) > VEH_WORLD_BOUND || std::fabs(st.py) > VEH_WORLD_BOUND || std::fabs(st.pz) > VEH_WORLD_BOUND) ok = false;
+    if (ok && v.hasState) {
+        // Note: std::max avoided here -- it collides with the Windows.h max() macro pulled in transitively
+        // on this build (no NOMINMAX); plain comparisons instead.
+        const float rawDt = (float)serverTime - (float)v.lastStateAtSec;
+        const float dtSince = rawDt > 0.f ? rawDt : 0.f;
+        const float dx = st.px - v.lastState.px, dy = st.py - v.lastState.py, dz = st.pz - v.lastState.pz;
+        const float dpos = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const float maxDelta = speed * dtSince * 1.5f + 500.f; // always >= 500 (speed,dtSince >= 0)
+        if (dpos > maxDelta) ok = false;
+    }
+    if (!ok) {
+        ++v.violations;
+        std::printf("%s VEH_STATE veh=%u net=%u REJECTED (plausibility) violations=%d\n", logTag, st.vehId, pc.netId, v.violations);
+        if (v.violations > VEH_MAX_VIOLATIONS) {
+            std::printf("%s VEH veh=%u ownerChar=%u force-released (violations>%d)\n", logTag, v.vehId, v.ownerCharId, VEH_MAX_VIOLATIONS);
+            v.ownerCharId = 0; v.ownerAddr = wairld::net::Endpoint{}; v.atRest = true; v.violations = 0;
+            uint8_t gb[9]; int gn = EncodeVehGrant(gb, v.vehId, 0);
+            for (auto& c2 : clients) sock.SendTo(c2.ep, gb, gn);
+            VehBroadcastSpawn(sock, v, clients);
+        }
+        return false;
+    }
+    v.lastState = st; v.hasState = true; v.atRest = (st.flags & 0x1) != 0; v.lastStateAtSec = serverTime;
+    for (auto& c2 : clients) if (c2.netId != pc.netId) sock.SendTo(c2.ep, rbuf, VEH_STATE_WIRE_SIZE); // forward verbatim
+    outSt = st;
+    return true;
+}
+
+// MSG_VEH_RELEASE: verify sender==owner, store the final state as the rest state, release ownership,
+// broadcast GRANT(vehId, 0) -- same fan-out shape as VehHandleState's accept path.
+template <typename ClientT>
+static void VehHandleRelease(wairld::net::UdpSocket& sock, std::vector<ClientT>& clients, ClientT& pc, VehicleReg& v,
+                              const VehStateWire& st, const uint8_t* rbuf, double serverTime, const char* logTag) {
+    if (!(v.ownerCharId != 0 && v.ownerAddr == pc.ep && st.ownerCharId == v.ownerCharId)) return;
+    v.lastState = st; v.hasState = true; v.atRest = true; v.lastStateAtSec = serverTime;
+    v.ownerCharId = 0; v.ownerAddr = wairld::net::Endpoint{}; v.violations = 0;
+    // Forward the 0x55 body verbatim to every OTHER client first (same fan-out as 0x51) -- it carries the
+    // exiting owner's FINAL state (flags bit0=atRest), which proxies need to pin their rest pose instead of
+    // coasting past it from stale 0x51 interpolation.
+    for (auto& c2 : clients) if (c2.netId != pc.netId) sock.SendTo(c2.ep, rbuf, VEH_STATE_WIRE_SIZE);
+    uint8_t gb[9]; int gn = EncodeVehGrant(gb, v.vehId, 0);
+    for (auto& c2 : clients) sock.SendTo(c2.ep, gb, gn);
+    VehBroadcastSpawn(sock, v, clients);
+    std::printf("%s VEH_RELEASE veh=%u net=%u -> released, rest state stored\n", logTag, st.vehId, pc.netId);
+}
+
+// Owner timeout: no MSG_VEH_STATE for 3.0 s -> auto-release at last known state. Covers client disconnect
+// too: a disconnected client stops sending 0x51 the same as a hung one.
+template <typename ClientT>
+static void VehTickOwnerTimeout(wairld::net::UdpSocket& sock, std::vector<VehicleReg>& vehicles, std::vector<ClientT>& clients,
+                                 double serverTime, const char* logTag) {
+    for (auto& v : vehicles) {
+        if (v.ownerCharId == 0) continue;
+        if (serverTime - v.lastStateAtSec > (double)VEH_OWNER_TIMEOUT_S) {
+            std::printf("%s VEH veh=%u ownerChar=%u auto-released (3s timeout)\n", logTag, v.vehId, v.ownerCharId);
+            v.ownerCharId = 0; v.ownerAddr = wairld::net::Endpoint{}; v.atRest = true; v.violations = 0;
+            uint8_t gb[9]; int gn = EncodeVehGrant(gb, v.vehId, 0);
+            for (auto& c2 : clients) sock.SendTo(c2.ep, gb, gn);
+            VehBroadcastSpawn(sock, v, clients);
+        }
+    }
+}
+
+// MSG_VEH_SPAWN self-heal broadcast, every VEH_SPAWN_PERIOD_S (2.0 s -> 60 ticks @ 30 Hz).
+template <typename ClientT>
+static void VehTickSpawnHeal(wairld::net::UdpSocket& sock, std::vector<VehicleReg>& vehicles, std::vector<ClientT>& clients,
+                              uint32_t serverTick, float dt) {
+    if (serverTick % static_cast<uint32_t>(VEH_SPAWN_PERIOD_S / dt) == 0) {
+        for (auto& v : vehicles) VehBroadcastSpawn(sock, v, clients);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RunServerPred — authoritative server for predict+reconcile demo.
 // Spawns a player entity for each connecting client.  Drains MSG_INPUT datagrams
@@ -1096,11 +1458,42 @@ static int RunServerPred(int durSec) {
     entt::registry reg;
     std::unordered_map<uint32_t /*netId*/, entt::entity> idToEnt;
 
+    // Combat (P-combat-1): AOI grid for hit-candidate queries + a stationary DUMMY target for firebot tests.
+    wairld::AOIGrid aoi(wairld::proto::WORLD_MIN, wairld::proto::WORLD_MAX, 10000.f);
+    const uint32_t DUMMY_ID = 9999;
+    {
+        auto e = reg.create();
+        reg.emplace<wairld::NetId>(e, DUMMY_ID);
+        reg.emplace<wairld::Position>(e, wairld::Vec3{ 500.f, 0.f, 0.f });
+        reg.emplace<wairld::Health>(e);
+        reg.emplace<wairld::HitCapsuleShape>(e);
+        reg.emplace<wairld::HitboxHistory>(e);   // P-combat-2: rewind history
+        idToEnt[DUMMY_ID] = e;
+        reg.emplace<wairld::Score>(e);   // dummy scores too (so a kill on it is counted for the shooter)
+        aoi.Update(DUMMY_ID, 500.f, 0.f);
+    }
+
+    // P-mode-1: deathmatch match state. Demo: no warmup (Live immediately), quick respawn, spawn points.
+    wairld::match::MatchState match;
+    match.warmupSecs = 0.f; match.respawnDelay = 3.f; match.protectSecs = 2.f; match.fragLimit = 50; match.roundSecs = 600.f;
+    match.spawns = { wairld::SpawnPoint{ wairld::Vec3{ 500.f, 0.f, 0.f }, 0.f, 0 },
+                     wairld::SpawnPoint{ wairld::Vec3{ 1000.f, 1000.f, 0.f }, 0.f, 0 } };
+
+    // P-vehicle-1: vehicle registry (relay arbitration only, no server-side physics -- see LoadVehicleConfig above).
+    std::vector<VehicleReg> vehicles;
+    LoadVehicleConfig(vehicles);
+
     struct PredClient {
         wairld::net::Endpoint ep;
         uint32_t netId = 0;
         uint32_t lastProcessedSeq = 0;
         long long inputsApplied = 0;
+        // P2 multiplayer visibility: the client's self-reported UE WORLD transform (MSG_MYPOS). Relayed verbatim
+        // to every OTHER client via MSG_PLAYERS — no server<->UE coordinate mapping needed for rendering.
+        float px = 0.f, py = 0.f, pz = 0.f, yaw = 0.f;
+        uint32_t charId = 0;       // global auth character id (for remote appearance lookup)
+        uint32_t lastPosTick = 0;  // serverTick of the last MYPOS — stale clients are excluded from the relay
+        bool  hasPos = false;
     };
     std::vector<PredClient> clients;
     uint32_t nextNetId = 1;
@@ -1116,8 +1509,10 @@ static int RunServerPred(int durSec) {
     auto start    = Clock::now();
     auto nextTick = start;
     long long totalInputsApplied = 0;
+    uint32_t serverTick = 0; // P-combat-2: authoritative tick counter for rewind history
 
     while (std::chrono::duration<double>(Clock::now() - start).count() < durSec) {
+        const float serverTime = serverTick * DT; // seconds; MSG_FIRE rewinds relative to this
 
         // --- drain all pending datagrams ---
         {
@@ -1138,14 +1533,34 @@ static int RunServerPred(int durSec) {
                     reg.emplace<wairld::Position>(e, wairld::Vec3{ 0.f, 0.f, 0.f });
                     reg.emplace<wairld::Velocity>(e, wairld::Vec3{ 0.f, 0.f, 0.f });
                     reg.emplace<wairld::Yaw>(e, 0.f);
+                    reg.emplace<wairld::Health>(e);            // combat: shootable
+                    reg.emplace<wairld::HitCapsuleShape>(e);
+                    reg.emplace<wairld::HitboxHistory>(e);     // P-combat-2: rewind history
+                    reg.emplace<wairld::Score>(e);             // P-mode-1: frags/deaths
                     idToEnt[nc.netId] = e;
+                    aoi.Update(nc.netId, 0.f, 0.f);
                     clients.push_back(std::move(nc));
                     pc = &clients.back();
+                    { uint8_t wb[5]; int wn = EncodeWelcome(wb, pc->netId); sock.SendTo(pc->ep, wb, wn); } // tell the client its netId
+                    for (auto& v : vehicles) VehSendSpawn(sock, v, pc->ep); // P-vehicle-1: spawn table, immediately on join
                     std::printf("[serverpred] client connected -> netId=%u\n", pc->netId);
                     continue;
                 }
 
                 if (!pc) continue; // unknown sender before HELLO
+
+                // P2 visibility: the client reports its true UE world transform; we just store it for relay.
+                if (msgType == MSG_MYPOS && n >= 17) {
+                    int off = 1;
+                    std::memcpy(&pc->px,  rbuf + off, 4); off += 4;
+                    std::memcpy(&pc->py,  rbuf + off, 4); off += 4;
+                    std::memcpy(&pc->pz,  rbuf + off, 4); off += 4;
+                    std::memcpy(&pc->yaw, rbuf + off, 4); off += 4;
+                    if (n >= 21) { std::memcpy(&pc->charId, rbuf + off, 4); off += 4; }
+                    pc->hasPos = true;
+                    pc->lastPosTick = serverTick;
+                    continue;
+                }
 
                 if (msgType == MSG_INPUT && n >= 17) {
                     uint32_t seq = 0; float mx = 0.f, my = 0.f, dt = 0.f;
@@ -1162,13 +1577,132 @@ static int RunServerPred(int durSec) {
                         // Clamp dt: reject absurd values the client should never send.
                         const float safeDt = (dt > 0.f && dt < 0.1f) ? dt : DT;
                         ApplyMove(pos.v.x, pos.v.y, mx, my, safeDt);
+                        aoi.Update(pc->netId, pos.v.x, pos.v.y); // keep the hit-candidate grid current
                         pc->lastProcessedSeq = seq;
                         ++pc->inputsApplied;
                         ++totalInputsApplied;
                     }
                 }
+
+                // Combat (P-combat-1): a shot. Resolve server-authoritatively vs CURRENT AOI positions, apply
+                // damage, reply MSG_HEALTH (if hit) + MSG_HIT (always, so the client can end its predicted tracer).
+                if (msgType == MSG_FIRE && n >= 31) {
+                    uint32_t fseq, ftick; wairld::Vec3 o, d; uint16_t weap;
+                    DecodeFire(rbuf, fseq, ftick, o, d, weap);
+                    // P-combat-3: projectile weapon -> spawn a server-simulated projectile (resolved over ticks below).
+                    if (wairld::combat::GetWeapon(weap).projectile) {
+                        wairld::combat::SpawnProjectile(reg, pc->netId, o, d, weap, wairld::combat::GetWeapon(weap).projSpeed);
+                        std::printf("[serverpred] FIRE net=%u -> PROJECTILE weapon=%u\n", pc->netId, weap);
+                        continue;
+                    }
+                    // P-combat-2: rewind the AOI candidates to (serverTime - rtt/2 - interp) before tracing.
+                    // RTT source is 0 on this localhost demo path (interp still applies); production pulls it from
+                    // ReliableChannel::GetStats().avgRtt_ms (blueprint B.4). Stationary/slow targets => same as current.
+                    wairld::combat::FireResult fr =
+                        wairld::combat::ResolveFireRewound(reg, aoi, idToEnt, pc->netId, o, d, weap, serverTime, 0.f);
+                    uint8_t kind = fr.kind;
+                    if (fr.targetNetId != 0) {
+                        auto victimE = idToEnt[fr.targetNetId];
+                        // No damage during WARMUP or while the target is spawn-protected (P-mode-1 rules).
+                        const bool blocked = (match.phase == wairld::match::Phase::Warmup) || wairld::match::IsProtected(reg, victimE);
+                        auto& th = reg.get<wairld::Health>(victimE);
+                        if (!blocked) {
+                            th.hp -= fr.damage;
+                            if (th.hp <= 0.f && th.alive) {
+                                th.hp = 0.f; kind = wairld::combat::HK_KILL;
+                                wairld::match::ApplyKill(reg, idToEnt[pc->netId], victimE, match); // score + respawn timer
+                                const auto& sc = reg.get<wairld::Score>(idToEnt[pc->netId]);
+                                uint8_t sb[13]; int ss = EncodeScore(sb, pc->netId, sc.frags, sc.deaths);
+                                for (auto& c2 : clients) sock.SendTo(c2.ep, sb, ss); // broadcast the frag
+                            }
+                        }
+                        uint8_t hb[14]; int hs = EncodeHealth(hb, fr.targetNetId, th.hp, th.alive ? 1 : 0, pc->netId);
+                        sock.SendTo(pc->ep, hb, hs);
+                        std::printf("[serverpred] FIRE net=%u -> HIT target=%u dmg=%.0f hp=%.0f%s%s\n",
+                                    pc->netId, fr.targetNetId, blocked ? 0.f : fr.damage, th.hp,
+                                    th.alive ? "" : " KILL", blocked ? " (blocked)" : "");
+                    } else {
+                        std::printf("[serverpred] FIRE net=%u -> MISS\n", pc->netId);
+                    }
+                    uint8_t hitb[22]; int hn = EncodeHit(hitb, pc->netId, fr.targetNetId, fr.impact, kind);
+                    sock.SendTo(pc->ep, hitb, hn);
+                }
+
+                // P-vehicle-1: claim a vehicle (shared helper -- see VehHandleClaim above RunServerPred).
+                if (msgType == MSG_VEH_CLAIM && n >= 9) {
+                    VehHandleClaim(sock, vehicles, clients, *pc, rbuf, n, (double)serverTime, "[serverpred]");
+                    continue;
+                }
+
+                // P-vehicle-1: owner state stream, 20 Hz (shared helper). Race-groundwork's item-3 position
+                // sync doesn't apply here -- RunServerPred is the deathmatch demo, not a race instance.
+                if (msgType == MSG_VEH_STATE && n >= VEH_STATE_WIRE_SIZE) {
+                    VehStateWire st{};
+                    DecodeVehState(rbuf, st);
+                    VehicleReg* v = VehFind(vehicles, st.vehId);
+                    if (v) {
+                        VehStateWire accepted{};
+                        VehHandleState(sock, clients, *pc, *v, st, rbuf, (double)serverTime, accepted, "[serverpred]");
+                    }
+                    continue;
+                }
+
+                // P-vehicle-1: driver exit (shared helper).
+                if (msgType == MSG_VEH_RELEASE && n >= VEH_STATE_WIRE_SIZE) {
+                    VehStateWire st{};
+                    DecodeVehState(rbuf, st);
+                    VehicleReg* v = VehFind(vehicles, st.vehId);
+                    if (v) VehHandleRelease(sock, clients, *pc, *v, st, rbuf, (double)serverTime, "[serverpred]");
+                    continue;
+                }
             }
         }
+
+        // --- P-combat-2: capture this tick's hitbox transform into every entity's rewind ring buffer ---
+        for (auto e2 : reg.view<wairld::Position, wairld::HitboxHistory>()) {
+            const auto& pos2 = reg.get<wairld::Position>(e2);
+            auto& hh = reg.get<wairld::HitboxHistory>(e2);
+            const float hz = reg.all_of<wairld::HitCapsuleShape>(e2) ? reg.get<wairld::HitCapsuleShape>(e2).halfHeight : 90.f;
+            wairld::HitCapsuleSample smp;
+            smp.tick = serverTick; smp.time = serverTime;
+            smp.center = wairld::Vec3{ pos2.v.x, pos2.v.y, pos2.v.z + hz };
+            smp.yaw = reg.all_of<wairld::Yaw>(e2) ? reg.get<wairld::Yaw>(e2).radians : 0.f;
+            hh.Push(smp);
+        }
+
+        // --- P-mode-1: advance the deathmatch (phase, respawns, spawn-protection countdown, win check) ---
+        wairld::match::TickMatch(reg, match, DT);
+
+        // --- P-combat-3: step projectiles + apply their hits (server-authoritative, same rules as hitscan) ---
+        {
+            std::vector<wairld::combat::ProjHit> phits;
+            wairld::combat::StepProjectiles(reg, aoi, idToEnt, DT, phits);
+            for (const auto& ph : phits) {
+                auto vit = idToEnt.find(ph.target), sit = idToEnt.find(ph.owner);
+                if (vit == idToEnt.end() || sit == idToEnt.end() || !reg.all_of<wairld::Health>(vit->second)) continue;
+                entt::entity victimE = vit->second, shooterE = sit->second;
+                if ((match.phase == wairld::match::Phase::Warmup) || wairld::match::IsProtected(reg, victimE)) continue; // blocked
+                auto& th = reg.get<wairld::Health>(victimE);
+                th.hp -= ph.damage;
+                uint8_t hk = ph.head ? wairld::combat::HK_HEAD : wairld::combat::HK_BODY;
+                if (th.hp <= 0.f && th.alive) {
+                    th.hp = 0.f; hk = wairld::combat::HK_KILL;
+                    wairld::match::ApplyKill(reg, shooterE, victimE, match);
+                    const auto& sc = reg.get<wairld::Score>(shooterE);
+                    uint8_t sb[13]; int ss = EncodeScore(sb, ph.owner, sc.frags, sc.deaths);
+                    for (auto& c2 : clients) sock.SendTo(c2.ep, sb, ss);
+                }
+                for (auto& c2 : clients) {
+                    if (c2.netId == ph.owner) { uint8_t hb[22]; int hn = EncodeHit(hb, ph.owner, ph.target, ph.impact, hk); sock.SendTo(c2.ep, hb, hn); }
+                    uint8_t hlb[14]; int hl = EncodeHealth(hlb, ph.target, th.hp, th.alive ? 1 : 0, ph.owner); sock.SendTo(c2.ep, hlb, hl);
+                }
+                std::printf("[serverpred] PROJHIT owner=%u target=%u dmg=%.0f hp=%.0f%s\n", ph.owner, ph.target, ph.damage, th.hp, th.alive ? "" : " KILL");
+            }
+        }
+
+        // --- P-vehicle-1: owner timeout + MSG_VEH_SPAWN self-heal broadcast (shared helpers) ---
+        VehTickOwnerTimeout(sock, vehicles, clients, (double)serverTime, "[serverpred]");
+        VehTickSpawnHeal(sock, vehicles, clients, serverTick, DT);
 
         // --- send authoritative player state to every client ---
         for (auto& pc : clients) {
@@ -1181,7 +1715,34 @@ static int RunServerPred(int durSec) {
             sock.SendTo(pc.ep, sbuf, sz);
         }
 
-        if (totalInputsApplied % 30 == 0 && !clients.empty()) {
+        // --- P2 multiplayer visibility: relay every OTHER client's self-reported UE transform, 10 Hz ---
+        if (serverTick % 3 == 0 && clients.size() > 1) {
+            uint8_t pkt[2 + 24 * 50]; // cap 50 players per packet (~1.2 KB)
+            for (auto& pc : clients) {
+                int off = 0; pkt[off++] = MSG_PLAYERS;
+                uint8_t count = 0; int countAt = off++; // patched after fill
+                for (auto& other : clients) {
+                    if (other.netId == pc.netId || !other.hasPos || count >= 50) continue;
+                    // Ghost guard: a disconnected client stops sending MYPOS but stays in the list — relaying
+                    // its frozen last position forever leaves an eternal ghost standing in the world. 5s cutoff.
+                    if (serverTick - other.lastPosTick > 150) continue;
+                    std::memcpy(pkt + off, &other.netId,  4); off += 4;
+                    std::memcpy(pkt + off, &other.px,     4); off += 4;
+                    std::memcpy(pkt + off, &other.py,     4); off += 4;
+                    std::memcpy(pkt + off, &other.pz,     4); off += 4;
+                    std::memcpy(pkt + off, &other.yaw,    4); off += 4;
+                    std::memcpy(pkt + off, &other.charId, 4); off += 4;
+                    ++count;
+                }
+                pkt[countAt] = count;
+                if (count > 0) sock.SendTo(pc.ep, pkt, off);
+            }
+        }
+
+        // Gate on serverTick (once/sec @ 30Hz), not totalInputsApplied -- MSG_MYPOS/MSG_VEH_STATE-only
+        // clients (the live UE client, vehbot) never send MSG_INPUT, so totalInputsApplied stays 0 forever
+        // and "0 % 30 == 0" was true EVERY tick, flooding stdout at 30 lines/s.
+        if (serverTick % 30 == 0 && !clients.empty()) {
             auto& pc = clients[0];
             auto e  = idToEnt[pc.netId];
             auto& pos = reg.get<wairld::Position>(e);
@@ -1189,6 +1750,7 @@ static int RunServerPred(int durSec) {
                         pc.lastProcessedSeq, pc.inputsApplied, pos.v.x, pos.v.y);
         }
 
+        ++serverTick; // advance the authoritative rewind clock
         nextTick += std::chrono::milliseconds(33);
         std::this_thread::sleep_until(nextTick);
     }
@@ -1196,6 +1758,105 @@ static int RunServerPred(int durSec) {
     std::printf("[serverpred] done: %lld inputs applied from %zu client(s)\n",
                 totalInputsApplied, clients.size());
     sock.Close(); ShutdownSockets(); return 0;
+}
+
+// ---------------------------------------------------------------------------
+// RunFirebot — combat test client (P-combat-1 C.2): connect to serverpred, fire at the stationary DUMMY
+// (server spawns it at (500,0,0)), assert MSG_HIT; then fire away and assert a miss. Writes combat_results.txt.
+// ---------------------------------------------------------------------------
+static int RunFirebot(const char* host) {
+    using namespace wairld::net;
+    if (!InitSockets()) { std::printf("[firebot] WSAStartup failed\n"); return 1; }
+    UdpSocket sock;
+    if (!sock.Open(0)) { std::printf("[firebot] socket failed\n"); return 1; }
+    wairld::net::Endpoint server = UdpSocket::Resolve(host, PRED_PORT);
+    uint8_t hello[4] = { 'H','I',0,0 };
+    sock.SendTo(server, hello, 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // let the server spawn our player entity + send MSG_WELCOME
+
+    // C-1: receive our own netId (MSG_WELCOME) — the UE client needs this to know which health/score is "us".
+    uint32_t myNet = 0;
+    { auto t0 = Clock::now();
+      while (std::chrono::duration<double>(Clock::now() - t0).count() < 0.5 && myNet == 0) {
+          wairld::net::Endpoint from; uint8_t rb[64];
+          int n = sock.RecvFrom(from, rb, sizeof(rb));
+          if (n >= 5 && rb[0] == MSG_WELCOME) { std::memcpy(&myNet, rb + 1, 4); std::printf("[firebot] MSG_WELCOME netId=%u\n", myNet); }
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+      }
+    }
+
+    auto fireAndWait = [&](const wairld::Vec3& o, const wairld::Vec3& d, const char* label) -> int {
+        uint8_t fb[64]; int fn = EncodeFire(fb, 1, 0, o, d, /*weapon*/0);
+        sock.SendTo(server, fb, fn);
+        auto t0 = Clock::now();
+        while (std::chrono::duration<double>(Clock::now() - t0).count() < 1.0) {
+            wairld::net::Endpoint from; uint8_t rb[256]; int n;
+            while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) { // drain the whole backlog each pass (MSG_PLAYER_STATE flood)
+                if (n >= 22 && rb[0] == MSG_HIT) {
+                    uint32_t shooter, target; int off = 1;
+                    std::memcpy(&shooter, rb + off, 4); off += 4;
+                    std::memcpy(&target,  rb + off, 4); off += 4;
+                    std::printf("[firebot] %s -> MSG_HIT target=%u\n", label, target);
+                    return (int)target;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::printf("[firebot] %s -> no MSG_HIT (timeout)\n", label);
+        return -1;
+    };
+
+    // P-combat-3 net: fire a ROCKET (weapon 3, travel time) at the full-hp dummy -> DELAYED MSG_HIT. The 100-dmg
+    // rocket kills the dummy, so wait out its respawn (3s) + spawn-protection (2s) before the hitscan tests below.
+    int rocketHit = -1;
+    { uint8_t fb[64]; int fn = EncodeFire(fb, 1, 0, wairld::Vec3{ 0,0,90 }, wairld::Vec3{ 1,0,0 }, /*rocket*/3);
+      sock.SendTo(server, fb, fn);
+      auto t0 = Clock::now();
+      while (std::chrono::duration<double>(Clock::now() - t0).count() < 1.0 && rocketHit < 0) {
+          wairld::net::Endpoint from; uint8_t rb[256];
+          int n = sock.RecvFrom(from, rb, sizeof(rb));
+          if (n >= 22 && rb[0] == MSG_HIT) { uint32_t sh, tg; int off = 1; std::memcpy(&sh, rb + off, 4); off += 4; std::memcpy(&tg, rb + off, 4);
+              if (tg != 0) { rocketHit = (int)tg; std::printf("[firebot] ROCKET -> delayed MSG_HIT target=%u after %.3fs\n", tg, std::chrono::duration<double>(Clock::now() - t0).count()); } }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5600)); // dummy respawn (3s) + spawn-protection (2s) + margin
+
+    const int hit  = fireAndWait(wairld::Vec3{ 0,0,90 }, wairld::Vec3{  1,0,0 }, "aim-at-dummy(+X)");
+    const int miss = fireAndWait(wairld::Vec3{ 0,0,90 }, wairld::Vec3{ -1,0,0 }, "aim-away(-X)");
+
+    // P-mode-1: keep firing at the dummy until it dies -> the server broadcasts MSG_SCORE with our frag.
+    int frags = -1;
+    for (int shot = 0; shot < 10 && frags < 1; ++shot) {
+        uint8_t fb[64]; int fn = EncodeFire(fb, 1, 0, wairld::Vec3{ 0,0,90 }, wairld::Vec3{ 1,0,0 }, 0);
+        sock.SendTo(server, fb, fn);
+        auto t0 = Clock::now();
+        while (std::chrono::duration<double>(Clock::now() - t0).count() < 0.2) {
+            wairld::net::Endpoint from; uint8_t rb[256]; int n;
+            while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) { // drain the whole backlog each pass
+                if (n >= 13 && rb[0] == MSG_SCORE) {
+                    uint32_t nid, fr, de; int off = 1;
+                    std::memcpy(&nid, rb + off, 4); off += 4; std::memcpy(&fr, rb + off, 4); off += 4; std::memcpy(&de, rb + off, 4);
+                    if (nid == 1) { frags = (int)fr; std::printf("[firebot] MSG_SCORE net=1 frags=%u deaths=%u\n", fr, de); }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    }
+
+    const bool welcomePass = (myNet != 0), rocketPass = (rocketHit == 9999), hitPass = (hit > 0), missPass = (miss == 0), killPass = (frags >= 1);
+    const bool pass = welcomePass && rocketPass && hitPass && missPass && killPass;
+    std::printf("[firebot] WELCOME %s, ROCKET %s, HIT %s, MISS %s, KILL/SCORE %s -> %s\n",
+                welcomePass ? "PASS" : "FAIL", rocketPass ? "PASS" : "FAIL", hitPass ? "PASS" : "FAIL",
+                missPass ? "PASS" : "FAIL", killPass ? "PASS" : "FAIL", pass ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("combat_results.txt", "w")) {
+        std::fprintf(f, "firebot hit=%d(%s) miss=%d(%s) frags=%d(%s) result=%s\n",
+                     hit, hitPass ? "PASS" : "FAIL", miss, missPass ? "PASS" : "FAIL",
+                     frags, killPass ? "PASS" : "FAIL", pass ? "PASS" : "FAIL");
+        std::fclose(f);
+    }
+    sock.Close(); ShutdownSockets();
+    return pass ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1874,370 @@ static int RunServerPred(int durSec) {
 //   7. Discard acked inputs (seq <= lastProcessedSeq).
 //   8. Re-apply all unacked inputs in order (reconciliation).
 //
+// Loads course.cfg next to the exe (same convention as vehicles.cfg): checkpoint lines are `x|y|radius`
+// (course order = file order; course[0] = start/finish line), plus an optional `laps|N` line that overrides
+// RaceState::totalLaps. Blank lines and '#' comments are skipped. Missing file, or a file with zero valid
+// checkpoint lines, leaves `rs` untouched (caller must pre-seed the hardcoded demo course/laps) + warns --
+// per spec, course.cfg is a soft override, never a hard requirement.
+static void LoadRaceCourse(wairld::race::RaceState& rs) {
+    FILE* f = std::fopen("course.cfg", "r");
+    if (!f) { std::printf("[raceserver] WARNING: course.cfg not found next to the exe -- using built-in demo course\n"); return; }
+    std::vector<wairld::Checkpoint> course;
+    int laps = -1;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || line[0] == '\0') continue;
+        char* tok = std::strtok(line, "|");
+        if (!tok) continue;
+        if (std::strcmp(tok, "laps") == 0) {
+            tok = std::strtok(nullptr, "|\r\n");
+            if (tok) laps = std::atoi(tok);
+            continue;
+        }
+        wairld::Checkpoint cp{}; cp.index = (int)course.size();
+        cp.pos.x = (float)std::atof(tok);
+        tok = std::strtok(nullptr, "|");     if (!tok) continue; cp.pos.y = (float)std::atof(tok);
+        tok = std::strtok(nullptr, "|\r\n"); if (!tok) continue; cp.radius = (float)std::atof(tok);
+        course.push_back(cp);
+    }
+    std::fclose(f);
+    if (course.empty()) { std::printf("[raceserver] WARNING: course.cfg had no valid checkpoint lines -- using built-in demo course\n"); return; }
+    rs.course = std::move(course);
+    if (laps > 0) rs.totalLaps = laps;
+    std::printf("[raceserver] loaded %zu checkpoint(s), %d lap(s) from course.cfg\n", rs.course.size(), rs.totalLaps);
+}
+
+// ---------------------------------------------------------------------------
+// RunRaceServer (P-race-2) — authoritative on-foot race: players connect, drive via MSG_INPUT, the server validates
+// checkpoints (TickRace) and broadcasts MSG_LAP / MSG_FINISH. Same loop shape as RunServerPred, race rules instead of combat.
+// P-race-groundwork: also carries vehicles (same 0x50-0x55 relay as RunServerPred, shared helpers above) --
+// when a vehicle OWNER streams MSG_VEH_STATE, that owner's ECS Position is driven from the vehicle's motion
+// instead of MSG_INPUT, so TickRace validates checkpoints against where the vehicle actually is. Non-drivers
+// keep working exactly as before (MSG_INPUT -> ApplyMove). `port` parameterizes the previously-hardcoded
+// PRED_PORT bind so a race instance can run alongside RunServerPred on its own port (default 7779).
+// ---------------------------------------------------------------------------
+static int RunRaceServer(int durSec, uint16_t port) {
+    using namespace wairld::net;
+    if (!InitSockets()) { std::printf("[raceserver] WSAStartup failed\n"); return 1; }
+    UdpSocket sock;
+    if (!sock.Open(port)) { std::printf("[raceserver] bind UDP :%u failed\n", port); return 1; }
+    std::printf("[raceserver] listening on :%u for %d s\n", port, durSec);
+
+    entt::registry reg;
+    std::unordered_map<uint32_t, entt::entity> idToEnt;
+    wairld::race::RaceState rs;
+    rs.warmupSecs = 0.f; rs.raceSecs = 0.f; rs.totalLaps = 1;
+    rs.course = { wairld::Checkpoint{ 0, wairld::Vec3{ 600,0,0 }, 250.f },
+                  wairld::Checkpoint{ 1, wairld::Vec3{ 600,600,0 }, 250.f },
+                  wairld::Checkpoint{ 2, wairld::Vec3{ 0,600,0 }, 250.f } };
+    LoadRaceCourse(rs); // course.cfg override, if present (falls back to the hardcoded course above)
+
+    // P-race-groundwork: same vehicle registry + vehicles.cfg as RunServerPred (VehicleReg/LoadVehicleConfig
+    // are shared, defined above RunServerPred).
+    std::vector<VehicleReg> vehicles;
+    LoadVehicleConfig(vehicles, "[raceserver]");
+
+    struct RC {
+        wairld::net::Endpoint ep; uint32_t netId = 0; uint32_t lastSeq = 0; int lastLap = 0; int lastNextCP = 0; bool lastFin = false;
+        uint32_t charId = 0; // P-race-groundwork: set on MSG_VEH_CLAIM, same as PredClient -- links a vehicle owner back to its racer entity
+    };
+    std::vector<RC> clients; uint32_t nextNetId = 1;
+    auto findC = [&](const wairld::net::Endpoint& ep) -> RC* { for (auto& c : clients) if (c.ep == ep) return &c; return nullptr; };
+
+    const float DT = 1.f / 30.f; uint8_t rbuf[256];
+    uint32_t serverTick = 0; // P-race-groundwork: needed by the shared vehicle helpers (plausibility dt, owner-timeout)
+    auto start = Clock::now(); auto nextTick = start;
+    while (std::chrono::duration<double>(Clock::now() - start).count() < durSec) {
+        const float serverTime = serverTick * DT;
+        { wairld::net::Endpoint from; int n;
+          while ((n = sock.RecvFrom(from, rbuf, sizeof(rbuf))) >= 0) {
+            if (n < 1) continue;
+            RC* pc = findC(from);
+            if (!pc && rbuf[0] == 'H') {
+                RC nc{}; nc.ep = from; nc.netId = nextNetId++;
+                auto e = reg.create();
+                reg.emplace<wairld::NetId>(e, nc.netId);
+                reg.emplace<wairld::Position>(e, wairld::Vec3{ 0,0,0 });
+                reg.emplace<wairld::Velocity>(e, wairld::Vec3{ 0,0,0 });
+                reg.emplace<wairld::Yaw>(e, 0.f);
+                reg.emplace<wairld::RaceProgress>(e);
+                idToEnt[nc.netId] = e; clients.push_back(nc); pc = &clients.back();
+                { uint8_t wb[5]; int wn = EncodeWelcome(wb, pc->netId); sock.SendTo(pc->ep, wb, wn); }
+                for (auto& v : vehicles) VehSendSpawn(sock, v, pc->ep); // P-race-groundwork: spawn table, immediately on join
+                std::printf("[raceserver] racer connected -> netId=%u\n", pc->netId);
+                continue;
+            }
+            if (!pc) continue;
+            if (rbuf[0] == MSG_INPUT && n >= 17) {
+                uint32_t seq = 0; float mx = 0, my = 0, dt = 0; int off = 1;
+                std::memcpy(&seq, rbuf + off, 4); off += 4; std::memcpy(&mx, rbuf + off, 4); off += 4;
+                std::memcpy(&my, rbuf + off, 4); off += 4; std::memcpy(&dt, rbuf + off, 4); off += 4;
+                if (seq > pc->lastSeq) {
+                    auto& pos = reg.get<wairld::Position>(idToEnt[pc->netId]);
+                    const float sdt = (dt > 0.f && dt < 0.1f) ? dt : DT;
+                    ApplyMove(pos.v.x, pos.v.y, mx, my, sdt);
+                    pc->lastSeq = seq;
+                }
+                continue;
+            }
+
+            // P-race-groundwork: same 0x50-0x55 vehicle relay as RunServerPred (shared helpers).
+            if (rbuf[0] == MSG_VEH_CLAIM && n >= 9) {
+                VehHandleClaim(sock, vehicles, clients, *pc, rbuf, n, (double)serverTime, "[raceserver]");
+                continue;
+            }
+            if (rbuf[0] == MSG_VEH_STATE && n >= VEH_STATE_WIRE_SIZE) {
+                VehStateWire st{};
+                DecodeVehState(rbuf, st);
+                VehicleReg* v = VehFind(vehicles, st.vehId);
+                if (v) {
+                    VehStateWire accepted{};
+                    if (VehHandleState(sock, clients, *pc, *v, st, rbuf, (double)serverTime, accepted, "[raceserver]")) {
+                        // Item 3: drive THIS owner's checkpoint validation from the vehicle's motion, not
+                        // MSG_INPUT -- find the racer entity whose charId matches the accepted state's owner
+                        // (set on MSG_VEH_CLAIM above) and move its Position to the vehicle's XY (checkpoint
+                        // radius checks are XY-only, see Race.h InRadiusXY; z is left alone deliberately).
+                        for (auto& rc : clients) {
+                            if (rc.charId == 0 || rc.charId != accepted.ownerCharId) continue;
+                            auto& pos = reg.get<wairld::Position>(idToEnt[rc.netId]);
+                            pos.v.x = accepted.px; pos.v.y = accepted.py;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (rbuf[0] == MSG_VEH_RELEASE && n >= VEH_STATE_WIRE_SIZE) {
+                VehStateWire st{};
+                DecodeVehState(rbuf, st);
+                VehicleReg* v = VehFind(vehicles, st.vehId);
+                if (v) VehHandleRelease(sock, clients, *pc, *v, st, rbuf, (double)serverTime, "[raceserver]");
+                continue;
+            }
+          }
+        }
+        wairld::race::TickRace(reg, rs, DT);
+
+        // P-race-groundwork: same owner-timeout + MSG_VEH_SPAWN self-heal cadence as RunServerPred.
+        VehTickOwnerTimeout(sock, vehicles, clients, (double)serverTime, "[raceserver]");
+        VehTickSpawnHeal(sock, vehicles, clients, serverTick, DT);
+
+        for (auto& pc : clients) {
+            auto e = idToEnt[pc.netId];
+            auto& pos = reg.get<wairld::Position>(e);
+            uint32_t qx = wairld::proto::QuantizePos(pos.v.x), qy = wairld::proto::QuantizePos(pos.v.y), qz = wairld::proto::QuantizePos(pos.v.z);
+            uint8_t sbuf[32]; int sz = EncodePlayerState(sbuf, pc.lastSeq, qx, qy, qz); sock.SendTo(pc.ep, sbuf, sz);
+            auto& rp = reg.get<wairld::RaceProgress>(e);
+            if (rp.nextCP != pc.lastNextCP || rp.lap != pc.lastLap) {
+                pc.lastNextCP = rp.nextCP; pc.lastLap = rp.lap;
+                uint8_t lb[13]; int ln = EncodeLap(lb, pc.netId, (uint32_t)rp.lap, (uint32_t)rp.nextCP);
+                for (auto& c2 : clients) sock.SendTo(c2.ep, lb, ln);
+                std::printf("[raceserver] net=%u lap=%d nextCP=%d\n", pc.netId, rp.lap, rp.nextCP);
+            }
+            if (rp.finished && !pc.lastFin) {
+                pc.lastFin = true; uint32_t place = (uint32_t)rs.finishers.size();
+                uint8_t fb[13]; int fn = EncodeFinish(fb, pc.netId, rp.finishTime, place);
+                for (auto& c2 : clients) sock.SendTo(c2.ep, fb, fn);
+                std::printf("[raceserver] net=%u FINISHED t=%.2f place=%u\n", pc.netId, rp.finishTime, place);
+            }
+        }
+        ++serverTick;
+        nextTick += std::chrono::milliseconds(33); std::this_thread::sleep_until(nextTick);
+    }
+    std::printf("[raceserver] done\n"); sock.Close(); ShutdownSockets(); return 0;
+}
+
+// RunRaceBot (P-race-2 test) — connects, walks the course (steers toward its next checkpoint via MSG_INPUT using its
+// authoritative position + MSG_LAP), asserts it receives MSG_FINISH. Fully headless.
+static int RunRaceBot(const char* host) {
+    using namespace wairld::net;
+    if (!InitSockets()) return 1;
+    UdpSocket sock; if (!sock.Open(0)) return 1;
+    wairld::net::Endpoint server = UdpSocket::Resolve(host, PRED_PORT);
+    uint8_t hello[4] = { 'H','I',0,0 }; sock.SendTo(server, hello, 4);
+    struct CP { float x, y; }; CP course[3] = { {600,0},{600,600},{0,600} };
+    const float DT = 1.f / 30.f;
+    // Navigate by LOCAL PREDICTION (same ApplyMove as the server) — robust to snapshot lag. Advance our own
+    // checkpoint index when within radius; MSG_FINISH from the server is the authoritative confirmation.
+    float px = 0, py = 0; uint32_t seq = 1, myNet = 0; int nextCP = 0; bool finished = false; float ft = 0.f;
+    auto start = Clock::now(); auto nextTick = start;
+    while (std::chrono::duration<double>(Clock::now() - start).count() < 20.0 && !finished) {
+        wairld::net::Endpoint from; uint8_t rb[256]; int n;
+        while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) {
+            if (n >= 5 && rb[0] == MSG_WELCOME) std::memcpy(&myNet, rb + 1, 4);
+            else if (n >= 13 && rb[0] == MSG_FINISH) { uint32_t nid; int off = 1; std::memcpy(&nid, rb + off, 4); off += 4;
+                if (nid == myNet) { std::memcpy(&ft, rb + off, 4); finished = true; std::printf("[racebot] MSG_FINISH t=%.2f\n", ft); } }
+        }
+        if (myNet != 0) {
+            if (nextCP < 3) {
+                const float ax = course[nextCP].x - px, ay = course[nextCP].y - py;
+                if (ax * ax + ay * ay <= 250.f * 250.f) { std::printf("[racebot] reached CP%d\n", nextCP); ++nextCP; }
+            }
+            if (nextCP < 3) {
+                const float dx = course[nextCP].x - px, dy = course[nextCP].y - py;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                const float mx = len > 1e-3f ? dx / len : 0.f, my = len > 1e-3f ? dy / len : 0.f;
+                uint8_t fb[18]; int fn = EncodeInputMsg(fb, seq++, mx, my, DT); sock.SendTo(server, fb, fn);
+                ApplyMove(px, py, mx, my, DT); // predict locally (mirror the server's authoritative move)
+            } else {
+                uint8_t fb[18]; int fn = EncodeInputMsg(fb, seq++, 0.f, 0.f, DT); sock.SendTo(server, fb, fn); // idle, await MSG_FINISH
+            }
+        }
+        nextTick += std::chrono::milliseconds(33); std::this_thread::sleep_until(nextTick);
+    }
+    std::printf("[racebot] %s (net=%u nextCP=%d) -> %s\n", finished ? "reached MSG_FINISH" : "NO FINISH (timeout)", myNet, nextCP, finished ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("race_net_results.txt", "w")) { std::fprintf(f, "racebot finished=%d net=%u time=%.2f result=%s\n", finished ? 1 : 0, myNet, ft, finished ? "PASS" : "FAIL"); std::fclose(f); }
+    sock.Close(); ShutdownSockets(); return finished ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// RunVehBot (P-vehicle-1 test tool) — synthetic vehicle client, no UE client needed, for machine-
+// verifiable acceptance testing of the relay's vehicle path (DESIGN.md §6). Two modes:
+//   driver  (default): hello -> CLAIM (retry 1/s until GRANT; DENY -> exit 2) -> stream MSG_VEH_STATE
+//           at 20 Hz driving a figure-eight (lemniscate of Gerono) around the vehicle's received spawn
+//           pose for `seconds` s, with physically-consistent velocity/yaw-rate derivatives -> MSG_VEH_RELEASE
+//           -> exit 0.
+//   --observe: hello -> listen for `seconds` s, count MSG_VEH_STATE (0x51) for the target vehId -> exit 0
+//           if >= 15*(seconds-2) states were seen (2 s startup slack + ~2% loss allowance @ 20 Hz), else exit 1.
+// ---------------------------------------------------------------------------
+static int RunVehBot(const char* host, uint16_t port, uint32_t vehId, uint32_t charId, bool observe, int seconds) {
+    using namespace wairld::net;
+    if (!InitSockets()) { std::printf("[vehbot] WSAStartup failed\n"); return 1; }
+    UdpSocket sock;
+    if (!sock.Open(0)) { std::printf("[vehbot] socket open failed\n"); return 1; }
+    wairld::net::Endpoint server = UdpSocket::Resolve(host, port);
+    uint8_t hello[4] = { 'H','I',0,0 }; sock.SendTo(server, hello, 4);
+
+    if (observe) {
+        std::printf("[vehbot] observe veh=%u charId=%u for %ds via %s:%u\n", vehId, charId, seconds, host, port);
+        long long spawnCount = 0, stateCount = 0, grantCount = 0, releaseCount = 0;
+        auto start = Clock::now();
+        auto nextHello = start + std::chrono::seconds(1);
+        while (std::chrono::duration<double>(Clock::now() - start).count() < seconds) {
+            wairld::net::Endpoint from; uint8_t rb[256]; int n;
+            while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) {
+                if (n < 1) continue;
+                if (rb[0] == MSG_VEH_SPAWN) {
+                    uint32_t vid, oc; char bp[33]; float x, y, z, yaw; bool ar;
+                    if (DecodeVehSpawn(rb, n, vid, bp, x, y, z, yaw, oc, ar) && vid == vehId) ++spawnCount;
+                } else if (rb[0] == MSG_VEH_STATE && n >= VEH_STATE_WIRE_SIZE) {
+                    VehStateWire st{}; DecodeVehState(rb, st);
+                    if (st.vehId == vehId) ++stateCount;
+                } else if (rb[0] == MSG_VEH_RELEASE && n >= VEH_STATE_WIRE_SIZE) {
+                    // Forwarded verbatim by the relay so proxies can pin the exiting owner's final rest pose
+                    // instead of coasting past it from stale 0x51 interpolation (client SubmitRestState).
+                    VehStateWire st{}; DecodeVehState(rb, st);
+                    if (st.vehId == vehId) ++releaseCount;
+                } else if (rb[0] == MSG_VEH_GRANT && n >= 9) {
+                    uint32_t vid, oc; int off = 1; std::memcpy(&vid, rb + off, 4); off += 4; std::memcpy(&oc, rb + off, 4);
+                    if (vid == vehId) ++grantCount;
+                }
+            }
+            if (Clock::now() >= nextHello) { sock.SendTo(server, hello, 4); nextHello += std::chrono::seconds(1); } // keep the relay's client entry alive
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const double rate = stateCount / (double)seconds;
+        const int slackSeconds = seconds > 2 ? seconds - 2 : 0; // avoid std::max (Windows.h macro clash, see note above)
+        const long long need = 15LL * slackSeconds;
+        const bool pass = stateCount >= need;
+        std::printf("[vehbot] vehId=%u states=%lld rate=%.1fhz spawns=%lld grants=%lld releases=%lld\n",
+                    vehId, stateCount, rate, spawnCount, grantCount, releaseCount);
+        std::printf("[vehbot] observe -> %s (need>=%lld got=%lld)\n", pass ? "PASS" : "FAIL", need, stateCount);
+        sock.Close(); ShutdownSockets(); return pass ? 0 : 1;
+    }
+
+    // --- driver mode ---
+    std::printf("[vehbot] drive veh=%u charId=%u for %ds via %s:%u\n", vehId, charId, seconds, host, port);
+    float centerX = 0.f, centerY = 0.f, centerZ = 0.f, centerYawDeg = 0.f;
+    bool haveSpawn = false, granted = false, denied = false;
+    auto claimStart = Clock::now();
+    auto nextClaim = claimStart;
+    // Phase 1: learn the vehicle's spawn pose (from MSG_VEH_SPAWN, sent immediately after hello), then
+    // claim it, retrying 1/s until GRANT (ours) or DENY.
+    while (!granted && !denied && std::chrono::duration<double>(Clock::now() - claimStart).count() < 15.0) {
+        wairld::net::Endpoint from; uint8_t rb[256]; int n;
+        while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) {
+            if (n < 1) continue;
+            if (rb[0] == MSG_VEH_SPAWN) {
+                uint32_t vid, oc; bool ar; char bp[33];
+                if (DecodeVehSpawn(rb, n, vid, bp, centerX, centerY, centerZ, centerYawDeg, oc, ar) && vid == vehId) haveSpawn = true;
+            } else if (rb[0] == MSG_VEH_GRANT && n >= 9) {
+                uint32_t vid, oc; int off = 1; std::memcpy(&vid, rb + off, 4); off += 4; std::memcpy(&oc, rb + off, 4);
+                if (vid == vehId && oc == charId) granted = true;
+            } else if (rb[0] == MSG_VEH_DENY && n >= 9) {
+                uint32_t vid, cur; int off = 1; std::memcpy(&vid, rb + off, 4); off += 4; std::memcpy(&cur, rb + off, 4);
+                if (vid == vehId) { std::printf("[vehbot] CLAIM veh=%u -> DENY (owner=%u)\n", vehId, cur); denied = true; }
+            }
+        }
+        if (!granted && !denied && haveSpawn && Clock::now() >= nextClaim) {
+            uint8_t cb[9]; int off = 0; cb[off++] = MSG_VEH_CLAIM;
+            std::memcpy(cb + off, &vehId, 4); off += 4; std::memcpy(cb + off, &charId, 4); off += 4;
+            sock.SendTo(server, cb, off);
+            nextClaim = Clock::now() + std::chrono::seconds(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (denied) { sock.Close(); ShutdownSockets(); return 2; }
+    if (!granted) {
+        std::printf("[vehbot] CLAIM veh=%u -> timeout, no GRANT\n", vehId);
+        sock.Close(); ShutdownSockets(); return 1;
+    }
+    std::printf("[vehbot] GRANT veh=%u charId=%u -- driving figure-eight around (%.0f,%.0f,%.0f)\n", vehId, charId, centerX, centerY, centerZ);
+
+    // Phase 2: stream MSG_VEH_STATE at 20 Hz driving a lemniscate of Gerono (figure-eight), analytic
+    // x(t)=A*cos(wt), y(t)=(A/2)*sin(2wt): velocity is the exact derivative, yaw is heading (atan2(vy,vx)),
+    // and yaw-rate is the exact curvature-rate (vx*ay - vy*ax)/(vx^2+vy^2) -- all physically consistent.
+    const float A = 800.f, W = 1.5f; // A*W ~= 1200 cm/s (order-of-magnitude target speed)
+    const float HZ = 20.f;
+    long long statesSent = 0;
+    float lastX = centerX + A, lastY = centerY, lastZ = centerZ, lastYawDeg = 0.f;
+    auto driveStart = Clock::now();
+    auto nextTick = driveStart;
+    while (std::chrono::duration<double>(Clock::now() - driveStart).count() < seconds) {
+        const float t  = (float)std::chrono::duration<double>(Clock::now() - driveStart).count();
+        const float wt = W * t;
+        const float x  = centerX + A * std::cos(wt);
+        const float y  = centerY + 0.5f * A * std::sin(2.f * wt);
+        const float vx = -A * W * std::sin(wt);
+        const float vy = A * W * std::cos(2.f * wt);
+        const float ax = -A * W * W * std::cos(wt);
+        const float ay = -2.f * A * W * W * std::sin(2.f * wt);
+        const float speed2 = vx * vx + vy * vy;
+        const float yawDeg = std::atan2(vy, vx) * (180.f / 3.14159265358979323846f);
+        const float yawRateDeg = speed2 > 1e-3f ? ((vx * ay - vy * ax) / speed2) * (180.f / 3.14159265358979323846f) : 0.f;
+
+        VehStateWire st{};
+        st.vehId = vehId; st.ownerCharId = charId; st.senderTime = t;
+        st.px = x; st.py = y; st.pz = centerZ;
+        st.rotPitch = 0.f; st.rotYaw = yawDeg; st.rotRoll = 0.f;
+        st.vx = vx; st.vy = vy; st.vz = 0.f;
+        st.avx = 0.f; st.avy = 0.f; st.avz = yawRateDeg;
+        st.flags = 0; // moving
+        uint8_t sb[VEH_STATE_WIRE_SIZE]; int sn = EncodeVehState(MSG_VEH_STATE, sb, st);
+        sock.SendTo(server, sb, sn);
+        ++statesSent;
+        lastX = x; lastY = y; lastZ = centerZ; lastYawDeg = yawDeg;
+
+        wairld::net::Endpoint from; uint8_t rb[256]; int n;
+        while ((n = sock.RecvFrom(from, rb, sizeof(rb))) >= 0) { /* drain (GRANT/DENY safety net); driver ignores replies */ }
+
+        nextTick += std::chrono::microseconds((long long)(1000000.0 / HZ));
+        std::this_thread::sleep_until(nextTick);
+    }
+
+    // Phase 3: release with a final at-rest state (wherever driving actually stopped -- no teleport).
+    {
+        VehStateWire fin{};
+        fin.vehId = vehId; fin.ownerCharId = charId; fin.senderTime = (float)seconds;
+        fin.px = lastX; fin.py = lastY; fin.pz = lastZ; fin.rotYaw = lastYawDeg;
+        fin.flags = 0x1; // atRest
+        uint8_t fb[VEH_STATE_WIRE_SIZE]; int fn = EncodeVehState(MSG_VEH_RELEASE, fb, fin);
+        sock.SendTo(server, fb, fn);
+    }
+    std::printf("[vehbot] veh=%u statesSent=%lld -> RELEASE, done\n", vehId, statesSent);
+    sock.Close(); ShutdownSockets(); return 0;
+}
+
 // Measures and prints: avg/max prediction error, reconciles/sec, inputs in-flight.
 // ---------------------------------------------------------------------------
 static int RunClientPred(const char* host, int durSec) {
@@ -1764,8 +2789,467 @@ static int RunReliab() {
 
 #endif // _WIN32
 
+// combattest — deterministic P-combat-1 unit test of the hitscan math (no sockets, no UE, no GPU).
+// Verifies RayCapsule (hit/miss/headshot) + ResolveFireCurrent (target/damage/death/dead-not-hittable).
+static int RunCombatTest() {
+    using namespace wairld;
+    using namespace wairld::combat;
+    int pass = 0, fail = 0;
+    auto CHECK = [&](bool cond, const char* name) {
+        if (cond) { ++pass; std::printf("[combat] PASS %s\n", name); }
+        else      { ++fail; std::printf("[combat] FAIL %s\n", name); }
+    };
+
+    // 1. RayCapsule direct: body hit / miss / headshot
+    {
+        const Vec3 origin{ 0,0,90 };
+        const Vec3 center{ 500,0,90 };   // capsule 5 m ahead on +X, spine z=0..180
+        float dist; bool head;
+        CHECK(RayCapsule(origin, {1,0,0}, 100000.f, center, 40.f, 90.f, dist, head) && !head && dist > 100.f, "raycapsule body hit +X");
+        CHECK(!RayCapsule(origin, {0,1,0}, 100000.f, center, 40.f, 90.f, dist, head), "raycapsule miss +Y (aimed away)");
+        const Vec3 headAim = Norm(Vec3{ 500.f, 0.f, 80.f }); // toward the top of the capsule
+        CHECK(RayCapsule(origin, headAim, 100000.f, center, 40.f, 90.f, dist, head) && head, "raycapsule headshot band");
+    }
+
+    // 2. ResolveFireCurrent against a 2-entity registry + AOI (target, damage, death, dead-not-hittable)
+    {
+        entt::registry reg;
+        AOIGrid aoi(-100000.f, 100000.f, 10000.f);
+        std::unordered_map<uint32_t, entt::entity> idToEnt;
+        auto mk = [&](uint32_t id, float x, float y) {
+            auto e = reg.create();
+            reg.emplace<NetId>(e, id);
+            reg.emplace<Position>(e, Vec3{ x, y, 0.f });
+            reg.emplace<Health>(e);
+            reg.emplace<HitCapsuleShape>(e);
+            idToEnt[id] = e; aoi.Update(id, x, y); return e;
+        };
+        mk(1, 0.f, 0.f);     // shooter
+        mk(2, 500.f, 0.f);   // target 5 m ahead on +X
+
+        FireResult r = ResolveFireCurrent(reg, aoi, idToEnt, 1, Vec3{0,0,90}, Vec3{1,0,0}, 0);
+        CHECK(r.targetNetId == 2 && r.kind != HK_MISS && std::fabs(r.damage - 25.f) < 1.f, "resolvefire hits target +X (25 dmg)");
+        FireResult m = ResolveFireCurrent(reg, aoi, idToEnt, 1, Vec3{0,0,90}, Vec3{-1,0,0}, 0);
+        CHECK(m.targetNetId == 0, "resolvefire miss -X (aimed away)");
+
+        Health& th = reg.get<Health>(idToEnt[2]);
+        for (int i = 0; i < 4 && th.alive; ++i) { // 4x25 = 100 -> dead
+            FireResult h = ResolveFireCurrent(reg, aoi, idToEnt, 1, Vec3{0,0,90}, Vec3{1,0,0}, 0);
+            if (h.targetNetId == 2) { th.hp -= h.damage; if (th.hp <= 0.f) th.alive = false; }
+        }
+        CHECK(!th.alive && th.hp <= 0.f, "target dies after 100 dmg (server-authoritative)");
+        FireResult d = ResolveFireCurrent(reg, aoi, idToEnt, 1, Vec3{0,0,90}, Vec3{1,0,0}, 0);
+        CHECK(d.targetNetId == 0, "dead target no longer hittable");
+    }
+
+    // 3. Rewind / lag compensation (P-combat-2): SampleAt interpolation + rewound hit/miss.
+    {
+        HitboxHistory hist;
+        const float STEP = 500.f / 30.f;   // 16.667 cm/tick (500 cm/s dummy walking +X)
+        const float DT   = 1.f / 30.f;
+        for (int k = 0; k < HitboxHistory::CAP; ++k) {
+            HitCapsuleSample s; s.tick = (uint32_t)k; s.time = k * DT; s.center = Vec3{ k * STEP, 0.f, 90.f };
+            hist.Push(s);
+        }
+        Vec3 c;
+        CHECK(SampleAt(hist, 8 * DT, c) && std::fabs(c.x - 8 * STEP) < 0.5f, "SampleAt exact tick");
+        CHECK(SampleAt(hist, 8.5f * DT, c) && std::fabs(c.x - 8.5f * STEP) < 0.5f, "SampleAt LERP mid-tick");
+        CHECK(!SampleAt(hist, -1.0f, c), "SampleAt older-than-history -> false");
+
+        entt::registry reg; AOIGrid aoi(-100000.f, 100000.f, 10000.f);
+        std::unordered_map<uint32_t, entt::entity> idToEnt;
+        auto e = reg.create();
+        reg.emplace<NetId>(e, 9999u);
+        reg.emplace<Position>(e, Vec3{ 15 * STEP, 0.f, 0.f });   // current (newest) pos
+        reg.emplace<Health>(e);
+        reg.emplace<HitCapsuleShape>(e);
+        reg.emplace<HitboxHistory>(e, hist);
+        idToEnt[9999u] = e;
+        aoi.Update(9999u, 15 * STEP, 0.f);
+
+        const float serverTime = 15 * DT;
+        Vec3 rc; SampleAt(hist, serverTime - 0.2f, rc);  // shooter rtt=200 -> rewindMs=200 -> target 0.2s back
+        // Fire aimed at the REWOUND position -> HIT (server rewinds the target to where the shooter saw it).
+        FireResult hitR = ResolveFireRewound(reg, aoi, idToEnt, 1, Vec3{ rc.x, -1000.f, 90.f }, Vec3{0,1,0}, 0, serverTime, 200.f);
+        CHECK(hitR.targetNetId == 9999, "rewound HIT at past position (favor-the-shooter)");
+        // Fire aimed at the CURRENT position -> MISS (rewound target has moved away). Proves rewind actually happens.
+        FireResult missR = ResolveFireRewound(reg, aoi, idToEnt, 1, Vec3{ 15 * STEP, -1000.f, 90.f }, Vec3{0,1,0}, 0, serverTime, 200.f);
+        CHECK(missR.targetNetId == 0, "rewound MISS when aiming at CURRENT pos (rewind moved target)");
+    }
+
+    std::printf("[combat] combattest: %d passed, %d failed -> %s\n", pass, fail, fail == 0 ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("combat_results.txt", "w")) {
+        std::fprintf(f, "combattest pass=%d fail=%d result=%s\n", pass, fail, fail == 0 ? "PASS" : "FAIL");
+        std::fclose(f);
+    }
+    return fail == 0 ? 0 : 1;
+}
+
+// matchtest — deterministic P-mode-1 deathmatch unit test (no sockets/GPU): warmup->live, kill->score, respawn,
+// spawn-protection (0 dmg), frag-limit->ended. Same harness style as combattest.
+static int RunMatchTest() {
+    using namespace wairld;
+    using namespace wairld::match;
+    int pass = 0, fail = 0;
+    auto CHECK = [&](bool c, const char* n){ if (c){++pass;std::printf("[match] PASS %s\n",n);} else {++fail;std::printf("[match] FAIL %s\n",n);} };
+
+    entt::registry reg;
+    MatchState m;
+    m.warmupSecs = 0.2f; m.respawnDelay = 0.2f; m.protectSecs = 0.2f; m.fragLimit = 3; m.roundSecs = 0.f;
+    m.spawns = { SpawnPoint{ Vec3{ 1000,0,0 },0,0 }, SpawnPoint{ Vec3{ -1000,0,0 },0,0 } };
+    const float DT = 1.f / 30.f;
+
+    auto mk = [&](uint32_t id, float x)->entt::entity {
+        auto e = reg.create();
+        reg.emplace<NetId>(e, id); reg.emplace<Position>(e, Vec3{ x,0,0 }); reg.emplace<Yaw>(e, 0.f);
+        reg.emplace<Health>(e); reg.emplace<HitCapsuleShape>(e); reg.emplace<HitboxHistory>(e); reg.emplace<Score>(e);
+        return e;
+    };
+    auto shooter = mk(1, 0.f);
+    auto victim  = mk(2, 500.f);
+
+    CHECK(m.phase == Phase::Warmup, "starts in WARMUP");
+    for (int i = 0; i < 8; ++i) TickMatch(reg, m, DT);   // 0.27s > 0.2 warmup
+    CHECK(m.phase == Phase::Live, "WARMUP -> LIVE after warmup");
+
+    ApplyKill(reg, shooter, victim, m);
+    CHECK(reg.get<Score>(shooter).frags == 1 && reg.get<Score>(victim).deaths == 1, "kill -> shooter frags=1, victim deaths=1");
+    CHECK(!reg.get<Health>(victim).alive && reg.all_of<RespawnTimer>(victim), "victim dead + has RespawnTimer");
+
+    for (int i = 0; i < 8; ++i) TickMatch(reg, m, DT);   // respawn after 0.2s
+    bool atSpawn = false;
+    for (auto& s : m.spawns) if (std::fabs(reg.get<Position>(victim).v.x - s.pos.x) < 1.f) atSpawn = true;
+    CHECK(reg.get<Health>(victim).alive && reg.get<Health>(victim).hp == 100.f && atSpawn && !reg.all_of<RespawnTimer>(victim),
+          "respawned: alive, full hp, at a spawn point");
+    CHECK(IsProtected(reg, victim), "spawn protection active after respawn");
+    CHECK(reg.get<HitboxHistory>(victim).At(0).teleported, "respawn pushed a teleported hitbox sample (lag-comp guard)");
+
+    { const float before = reg.get<Health>(victim).hp;
+      if (!IsProtected(reg, victim)) reg.get<Health>(victim).hp -= 25.f; // kill-hook guard blocks damage while protected
+      CHECK(reg.get<Health>(victim).hp == before, "protected target takes 0 damage"); }
+
+    for (int i = 0; i < 8; ++i) TickMatch(reg, m, DT);
+    CHECK(!IsProtected(reg, victim), "spawn protection expires");
+
+    reg.get<Score>(shooter).frags = m.fragLimit;
+    TickMatch(reg, m, DT);
+    CHECK(m.phase == Phase::Ended && m.winnerNetId == 1, "frag limit -> ENDED, winner=shooter");
+
+    std::printf("[match] matchtest: %d passed, %d failed -> %s\n", pass, fail, fail == 0 ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("match_results.txt", "w")) { std::fprintf(f, "matchtest pass=%d fail=%d result=%s\n", pass, fail, fail == 0 ? "PASS" : "FAIL"); std::fclose(f); }
+    return fail == 0 ? 0 : 1;
+}
+
+// combatbench — capacity test: N players densely co-located (one location), every player firing EVERY tick
+// (worst case; real players fire ~1-2/s not 30/s), running the full combat+match tick. Measures sim ms vs the
+// 33.3 ms @30Hz budget. Answers the near-term "does the server hold 100-150 in a shooter?" question. GPU-free.
+static int RunCombatBench(int N, int TICKS) {
+    using namespace wairld;
+    const float DT = 1.f / 30.f;
+    const float PLAZA = 15000.f; // 150 m — "everyone in one plaza" density (worst case for AOI candidate counts)
+    entt::registry reg;
+    AOIGrid aoi(-PLAZA, PLAZA, 10000.f);
+    std::unordered_map<uint32_t, entt::entity> idToEnt;
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> posd(-PLAZA, PLAZA), dird(-1.f, 1.f);
+    std::vector<uint32_t> ids; ids.reserve(N);
+    for (int i = 0; i < N; ++i) {
+        auto e = reg.create(); uint32_t id = (uint32_t)(i + 1);
+        reg.emplace<NetId>(e, id);
+        reg.emplace<Position>(e, Vec3{ posd(rng), posd(rng), 0.f });
+        reg.emplace<Velocity>(e, Vec3{ dird(rng), dird(rng), 0.f });
+        reg.emplace<Yaw>(e, 0.f);
+        reg.emplace<Health>(e); reg.emplace<HitCapsuleShape>(e); reg.emplace<HitboxHistory>(e); reg.emplace<Score>(e);
+        idToEnt[id] = e; aoi.Update(id, reg.get<Position>(e).v.x, reg.get<Position>(e).v.y); ids.push_back(id);
+    }
+    match::MatchState m; m.warmupSecs = 0.f; m.respawnDelay = 3.f; m.fragLimit = 0; m.roundSecs = 0.f;
+    m.spawns = { SpawnPoint{ Vec3{ 0,0,0 }, 0.f, 0 } };
+
+    double simSum = 0, simMax = 0; long long fires = 0, hits = 0; uint32_t serverTick = 0;
+    for (int t = 0; t < TICKS; ++t) {
+        auto t0 = Clock::now();
+        const float serverTime = serverTick * DT;
+        for (auto e : reg.view<Position, Velocity, NetId>()) {
+            auto& p = reg.get<Position>(e); auto& v = reg.get<Velocity>(e);
+            p.v.x += v.v.x * PLAYER_SPEED * DT; p.v.y += v.v.y * PLAYER_SPEED * DT;
+            if (p.v.x < -PLAZA || p.v.x > PLAZA) v.v.x = -v.v.x;
+            if (p.v.y < -PLAZA || p.v.y > PLAZA) v.v.y = -v.v.y;
+            aoi.Update(reg.get<NetId>(e).id, p.v.x, p.v.y);
+        }
+        for (auto e : reg.view<Position, HitboxHistory>()) {
+            auto& p = reg.get<Position>(e); auto& hh = reg.get<HitboxHistory>(e);
+            HitCapsuleSample s; s.tick = serverTick; s.time = serverTime; s.center = Vec3{ p.v.x, p.v.y, p.v.z + 90.f };
+            hh.Push(s);
+        }
+        for (uint32_t id : ids) {
+            auto& p = reg.get<Position>(idToEnt[id]);
+            combat::FireResult fr = combat::ResolveFireRewound(reg, aoi, idToEnt, id,
+                Vec3{ p.v.x, p.v.y, 90.f }, Vec3{ dird(rng), dird(rng), 0.f }, 0, serverTime, 30.f);
+            ++fires; if (fr.targetNetId) ++hits;
+        }
+        match::TickMatch(reg, m, DT);
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        simSum += ms; if (ms > simMax) simMax = ms; ++serverTick;
+    }
+    const double avg = simSum / TICKS, budget = 1000.0 / 30.0;
+    std::printf("[combatbench] N=%d ticks=%d | sim avg=%.3f ms max=%.3f ms (budget %.1f ms @30Hz) | fires=%lld hits=%lld | %s\n",
+                N, TICKS, avg, simMax, budget, fires, hits, avg < budget ? "WITHIN BUDGET" : "OVER BUDGET");
+    if (FILE* f = std::fopen("combatbench_results.txt", "w")) {
+        std::fprintf(f, "combatbench N=%d avg=%.3fms max=%.3fms budget=%.1fms result=%s\n", N, avg, simMax, budget, avg < budget ? "PASS" : "FAIL");
+        std::fclose(f);
+    }
+    return avg < budget ? 0 : 1;
+}
+
+// projtest — deterministic P-combat-3 projectile unit test (no sockets/GPU): travel-time hit, miss, no-tunneling.
+static int RunProjTest() {
+    using namespace wairld;
+    int pass = 0, fail = 0;
+    auto CHECK = [&](bool c, const char* n){ if (c){++pass;std::printf("[proj] PASS %s\n",n);} else {++fail;std::printf("[proj] FAIL %s\n",n);} };
+    const float DT = 1.f / 30.f;
+
+    entt::registry reg; AOIGrid aoi(-100000.f, 100000.f, 10000.f);
+    std::unordered_map<uint32_t, entt::entity> idToEnt;
+    auto mkTarget = [&](uint32_t id, float x, float y) {
+        auto e = reg.create(); reg.emplace<NetId>(e, id); reg.emplace<Position>(e, Vec3{ x,y,0 });
+        reg.emplace<Health>(e); reg.emplace<HitCapsuleShape>(e); idToEnt[id] = e; aoi.Update(id, x, y); return e;
+    };
+    mkTarget(2, 2000.f, 0.f);
+
+    // 1. Travel-time: a 5000 cm/s projectile aimed +X reaches the target several ticks later (not instantly).
+    combat::SpawnProjectile(reg, 1, Vec3{ 0,0,90 }, Vec3{ 1,0,0 }, 0, 5000.f);
+    int hitTick = -1; uint32_t hitTgt = 0;
+    for (int t = 0; t < 60 && hitTick < 0; ++t) {
+        std::vector<combat::ProjHit> hits; combat::StepProjectiles(reg, aoi, idToEnt, DT, hits);
+        if (!hits.empty()) { hitTick = t; hitTgt = hits[0].target; }
+    }
+    CHECK(hitTgt == 2 && hitTick > 1, "projectile travels and hits target (travel time, not instant)");
+
+    // 2. Miss: a projectile aimed +Y never reaches the +X target; expires with no hit.
+    combat::SpawnProjectile(reg, 1, Vec3{ 0,0,90 }, Vec3{ 0,1,0 }, 0, 5000.f);
+    bool anyHit = false;
+    for (int t = 0; t < 120; ++t) { std::vector<combat::ProjHit> hits; combat::StepProjectiles(reg, aoi, idToEnt, DT, hits); if (!hits.empty()) anyHit = true; }
+    CHECK(!anyHit, "projectile aimed away misses + expires (no hit)");
+
+    // 3. No-tunneling: a 100000 cm/s projectile moves 3333 cm/tick (past the 2000 target in ONE tick); the
+    //    continuous segment sweep must still catch it.
+    combat::SpawnProjectile(reg, 1, Vec3{ 0,0,90 }, Vec3{ 1,0,0 }, 0, 100000.f);
+    uint32_t fastTgt = 0;
+    for (int t = 0; t < 5 && fastTgt == 0; ++t) { std::vector<combat::ProjHit> hits; combat::StepProjectiles(reg, aoi, idToEnt, DT, hits); if (!hits.empty()) fastTgt = hits[0].target; }
+    CHECK(fastTgt == 2, "fast projectile does NOT tunnel through the target (segment sweep)");
+
+    std::printf("[proj] projtest: %d passed, %d failed -> %s\n", pass, fail, fail == 0 ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("proj_results.txt", "w")) { std::fprintf(f, "projtest pass=%d fail=%d result=%s\n", pass, fail, fail == 0 ? "PASS" : "FAIL"); std::fclose(f); }
+    return fail == 0 ? 0 : 1;
+}
+
+// racetest — deterministic P-race-1 unit test (no sockets/GPU): in-order checkpoint advance, corner-cut rejection,
+// radius-miss no-advance, lap wrap, finish+time, winner, splits. Same harness style as matchtest.
+static int RunRaceTest() {
+    using namespace wairld; using namespace wairld::race;
+    int pass = 0, fail = 0;
+    auto CHECK = [&](bool c, const char* n){ if (c){++pass;std::printf("[race] PASS %s\n",n);} else {++fail;std::printf("[race] FAIL %s\n",n);} };
+    const float DT = 1.f / 30.f;
+
+    entt::registry reg;
+    RaceState rs; rs.warmupSecs = 0.f; rs.raceSecs = 300.f; rs.totalLaps = 2;
+    rs.course = { Checkpoint{ 0, Vec3{ 1000,0,0 }, 200.f }, Checkpoint{ 1, Vec3{ 1000,1000,0 }, 200.f }, Checkpoint{ 2, Vec3{ 0,1000,0 }, 200.f } };
+    auto e = reg.create(); reg.emplace<NetId>(e, 1u); reg.emplace<Position>(e, Vec3{ 0,0,0 }); reg.emplace<RaceProgress>(e);
+    auto& rp = reg.get<RaceProgress>(e);
+
+    TickRace(reg, rs, DT);
+    CHECK(rs.phase == match::Phase::Live, "warmup -> live");
+    auto tp = [&](float x, float y){ reg.get<Position>(e).v = Vec3{ x,y,0 }; TickRace(reg, rs, DT); };
+
+    tp(1000, 0);    CHECK(rp.nextCP == 1, "in-order CP0 -> nextCP 1");
+    tp(0, 1000);    CHECK(rp.nextCP == 1, "out-of-order CP2 rejected (corner-cut prevented)");
+    tp(500, 500);   CHECK(rp.nextCP == 1, "radius miss -> no advance");
+    tp(1000, 1000); CHECK(rp.nextCP == 2, "in-order CP1 -> nextCP 2");
+    tp(0, 1000);    CHECK(rp.nextCP == 0 && rp.lap == 1, "final CP wraps -> lap 1");
+    tp(1000, 0); tp(1000, 1000); tp(0, 1000); // lap 2
+    CHECK(rp.finished && rp.finishTime > 0.f, "2 laps completed -> finished with a time");
+    CHECK(rs.winnerNetId == 1, "winner = the finisher");
+    CHECK(rp.splits.size() >= 6, "per-checkpoint splits recorded");
+
+    std::printf("[race] racetest: %d passed, %d failed -> %s\n", pass, fail, fail == 0 ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("race_results.txt", "w")) { std::fprintf(f, "racetest pass=%d fail=%d result=%s\n", pass, fail, fail == 0 ? "PASS" : "FAIL"); std::fclose(f); }
+    return fail == 0 ? 0 : 1;
+}
+
+// navtest — build a real navmesh from a flat ground with the ADOPTED Recast pipeline + query a Detour path. Proves
+// server-side navigation via the industry-standard lib (not hand-rolled). GPU-free.
+static int RunNavTest() {
+    const bool link = wairld::nav::DetourLinkSmoke();
+    std::printf("[nav] Detour link + allocators -> %s\n", link ? "PASS" : "FAIL");
+    const float verts[] = { -5000,0,-5000,  5000,0,-5000,  5000,0,5000,  -5000,0,5000 }; // 10000x10000 flat ground (Y-up)
+    const int   tris[]  = { 0,2,1, 0,3,2 }; // CCW from above -> upward normals -> walkable
+    wairld::nav::NavWorld nw;
+    const bool built = wairld::nav::BuildNavMesh(nw, verts, 4, tris, 2);
+    std::printf("[nav] BuildNavMesh (Recast solo pipeline) -> %s\n", built ? "PASS" : "FAIL");
+    int pc = 0, found = 0;
+    if (built) {
+        const float s[3] = { -4000,0,-4000 }, e[3] = { 4000,0,4000 };
+        found = wairld::nav::FindPath(nw, s, e, pc);
+        std::printf("[nav] Detour FindPath (diagonal) -> %s (path polys=%d)\n", found > 0 ? "PASS" : "FAIL", pc);
+    }
+    const bool ok = link && built && found > 0;
+    std::printf("[nav] navtest -> %s\n", ok ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("nav_results.txt", "w")) { std::fprintf(f, "navtest link=%d built=%d pathPolys=%d result=%s\n", link ? 1 : 0, built ? 1 : 0, pc, ok ? "PASS" : "FAIL"); std::fclose(f); }
+    return ok ? 0 : 1;
+}
+
+// Shared flat-ground navmesh builder for the crowd tests (20000x20000, Y-up, walkable).
+static bool BuildTestGround(wairld::nav::NavWorld& nw) {
+    static const float verts[] = { -10000,0,-10000,  10000,0,-10000,  10000,0,10000,  -10000,0,10000 };
+    static const int   tris[]  = { 0,2,1, 0,3,2 };
+    return wairld::nav::BuildNavMesh(nw, verts, 4, tris, 2);
+}
+static float XZDist(const float* a, const float* b) { const float dx = a[0]-b[0], dz = a[2]-b[2]; return std::sqrt(dx*dx + dz*dz); }
+
+// crowdtest — a dtCrowd agent path-follows toward a target on a real navmesh (proves the ADOPTED DetourCrowd works).
+static int RunCrowdTest() {
+    wairld::nav::NavWorld nw;
+    const bool built = BuildTestGround(nw);
+    std::printf("[crowd] navmesh -> %s\n", built ? "PASS" : "FAIL");
+    if (!built) return 1;
+    wairld::nav::Crowd crowd;
+    const bool init = crowd.Init(nw.mesh);
+    std::printf("[crowd] dtCrowd init -> %s\n", init ? "PASS" : "FAIL");
+    float startPos[3] = { -8000,0,-8000 }, target[3] = { 8000,0,8000 };
+    const int idx = crowd.AddAgent(startPos);
+    const bool set = crowd.SetTarget(idx, target, nw.query);
+    std::printf("[crowd] addAgent+setTarget -> %s (idx=%d)\n", (idx >= 0 && set) ? "PASS" : "FAIL", idx);
+    const float d0 = XZDist(startPos, target);
+    for (int i = 0; i < 200; ++i) crowd.Update(1.f / 30.f);
+    const dtCrowdAgent* ag = crowd.GetAgent(idx);
+    const float d1 = XZDist(ag->npos, target);
+    const bool moved = (d1 < d0 - 1500.f); // path-followed at least ~15 m toward the target
+    std::printf("[crowd] agent navigated toward target: d0=%.0f -> d1=%.0f (moved %.0f) -> %s\n", d0, d1, d0 - d1, moved ? "PASS" : "FAIL");
+    const bool ok = built && init && idx >= 0 && set && moved;
+    std::printf("[crowd] crowdtest -> %s\n", ok ? "PASS" : "FAIL");
+    if (FILE* f = std::fopen("crowd_results.txt", "w")) { std::fprintf(f, "crowdtest moved=%.0f result=%s\n", d0 - d1, ok ? "PASS" : "FAIL"); std::fclose(f); }
+    return ok ? 0 : 1;
+}
+
+// crowdbench — N dtCrowd NPCs navigating simultaneously; measures the crowd-update ms vs the 33.3 ms @30Hz budget.
+static int RunCrowdBench(int N, int TICKS) {
+    wairld::nav::NavWorld nw;
+    if (!BuildTestGround(nw)) { std::printf("[crowd] navmesh FAIL\n"); return 1; }
+    wairld::nav::Crowd crowd;
+    if (!crowd.Init(nw.mesh, N + 16)) { std::printf("[crowd] init FAIL\n"); return 1; }
+    std::mt19937 rng(777); std::uniform_real_distribution<float> pd(-9000.f, 9000.f);
+    std::vector<int> ids; ids.reserve(N);
+    for (int i = 0; i < N; ++i) { float p[3] = { pd(rng),0,pd(rng) }; int id = crowd.AddAgent(p); if (id >= 0) ids.push_back(id); }
+    for (int id : ids) { float t[3] = { pd(rng),0,pd(rng) }; crowd.SetTarget(id, t, nw.query); }
+    double sum = 0, mx = 0;
+    for (int t = 0; t < TICKS; ++t) {
+        auto t0 = Clock::now(); crowd.Update(1.f / 30.f);
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        sum += ms; if (ms > mx) mx = ms;
+    }
+    const double avg = sum / TICKS, budget = 1000.0 / 30.0;
+    std::printf("[crowdbench] N=%d agents ticks=%d | crowd update avg=%.3f ms max=%.3f ms (budget %.1f ms) | %s\n",
+                (int)ids.size(), TICKS, avg, mx, budget, avg < budget ? "WITHIN BUDGET" : "OVER BUDGET");
+    return avg < budget ? 0 : 1;
+}
+
+// navcrowd — the ADOPTED DetourCrowd wired into the LIVE sim: N NPC entities in the EnTT ECS, each backed by a dtCrowd
+// agent that path-navigates to a target (re-targets on arrival); positions sync dtCrowd -> ECS Position -> AOI grid
+// every tick. Server-authoritative navigating crowd (the real WorldSpawner replacement). Measures the integrated tick.
+static int RunNavCrowd(int N, int TICKS) {
+    using namespace wairld;
+    nav::NavWorld nw;
+    if (!BuildTestGround(nw)) { std::printf("[navcrowd] navmesh FAIL\n"); return 1; }
+    nav::Crowd crowd;
+    if (!crowd.Init(nw.mesh, N + 16)) { std::printf("[navcrowd] crowd init FAIL\n"); return 1; }
+    entt::registry reg;
+    AOIGrid aoi(-10000.f, 10000.f, 2000.f);
+    std::mt19937 rng(555); std::uniform_real_distribution<float> pd(-9000.f, 9000.f);
+    struct NpcRef { int agent; entt::entity e; };
+    std::vector<NpcRef> npcs; npcs.reserve(N);
+    for (int i = 0; i < N; ++i) {
+        float p[3] = { pd(rng), 0.f, pd(rng) };
+        const int aid = crowd.AddAgent(p);
+        if (aid < 0) continue;
+        auto e = reg.create();
+        reg.emplace<NetId>(e, (uint32_t)(i + 1));
+        reg.emplace<Position>(e, Vec3{ p[0], p[2], 0.f });   // ECS X,Y  <-  Recast X,Z
+        reg.emplace<NpcTag>(e);
+        aoi.Update((uint32_t)(i + 1), p[0], p[2]);
+        float t[3] = { pd(rng), 0.f, pd(rng) }; crowd.SetTarget(aid, t, nw.query);
+        npcs.push_back({ aid, e });
+    }
+    const float DT = 1.f / 30.f, arriveR = 250.f;
+    double sum = 0, mx = 0; long long retargets = 0;
+    for (int tk = 0; tk < TICKS; ++tk) {
+        auto t0 = Clock::now();
+        crowd.Update(DT);
+        for (auto& n : npcs) {
+            const dtCrowdAgent* ag = crowd.GetAgent(n.agent);
+            auto& pos = reg.get<Position>(n.e);
+            pos.v.x = ag->npos[0]; pos.v.y = ag->npos[2];               // sync nav -> ECS
+            aoi.Update(reg.get<NetId>(n.e).id, pos.v.x, pos.v.y);        // keep AOI current
+            const float tx = ag->targetPos[0] - ag->npos[0], tz = ag->targetPos[2] - ag->npos[2];
+            if (tx * tx + tz * tz < arriveR * arriveR) { float t[3] = { pd(rng),0.f,pd(rng) }; crowd.SetTarget(n.agent, t, nw.query); ++retargets; }
+        }
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        sum += ms; if (ms > mx) mx = ms;
+    }
+    const double avg = sum / TICKS, budget = 1000.0 / 30.0;
+    std::printf("[navcrowd] N=%d NPCs (dtCrowd nav + ECS + AOI, integrated) avg=%.3f ms max=%.3f ms (budget %.1f) retargets=%lld | %s\n",
+                (int)npcs.size(), avg, mx, budget, retargets, avg < budget ? "WITHIN BUDGET" : "OVER BUDGET");
+    return avg < budget ? 0 : 1;
+}
+
+// navcrowdshard — the DetourCrowd sharded toward the 20k goal: `shards` independent dtCrowd instances (each ~hundreds
+// of agents, dtCrowd's sweet spot) on the shared navmesh, all navigating. Proves the navigating-NPC path scales to
+// thousands via the existing shard model. Measures the total per-tick update across all shards.
+static int RunNavCrowdShard(int totalNPCs, int shards, int TICKS) {
+    using namespace wairld;
+    if (shards < 1) shards = 1;
+    nav::NavWorld nw;
+    if (!BuildTestGround(nw)) { std::printf("[navcrowdshard] navmesh FAIL\n"); return 1; }
+    std::vector<std::unique_ptr<nav::Crowd>> crowds;
+    std::mt19937 rng(999); std::uniform_real_distribution<float> pd(-9000.f, 9000.f);
+    const int per = totalNPCs / shards; int total = 0;
+    for (int s = 0; s < shards; ++s) {
+        auto c = std::make_unique<nav::Crowd>();
+        if (!c->Init(nw.mesh, per + 16)) { std::printf("[navcrowdshard] shard %d init FAIL (per=%d)\n", s, per); return 1; }
+        for (int i = 0; i < per; ++i) { float p[3] = { pd(rng),0.f,pd(rng) }; int a = c->AddAgent(p); if (a >= 0) { float t[3] = { pd(rng),0.f,pd(rng) }; c->SetTarget(a, t, nw.query); ++total; } }
+        crowds.push_back(std::move(c));
+    }
+    double sum = 0, mx = 0; const float DT = 1.f / 30.f;
+    for (int tk = 0; tk < TICKS; ++tk) {
+        auto t0 = Clock::now();
+        for (auto& c : crowds) c->Update(DT);
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        sum += ms; if (ms > mx) mx = ms;
+    }
+    const double avg = sum / TICKS, budget = 1000.0 / 30.0;
+    std::printf("[navcrowdshard] %d navigating NPCs across %d dtCrowd shards | total update avg=%.3f ms max=%.3f ms (budget %.1f) | %s\n",
+                total, shards, avg, mx, budget, avg < budget ? "WITHIN BUDGET" : "OVER BUDGET");
+    return avg < budget ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // unbuffered stdout: real-time logs when redirected to a file
     std::string mode = argc > 1 ? argv[1] : "bench";
+    if (mode == "combatbench") return RunCombatBench(argc > 2 ? std::atoi(argv[2]) : 150, argc > 3 ? std::atoi(argv[3]) : 300);
+    if (mode == "crowdtest")   return RunCrowdTest();
+    if (mode == "crowdbench")  return RunCrowdBench(argc > 2 ? std::atoi(argv[2]) : 200, argc > 3 ? std::atoi(argv[3]) : 300);
+    if (mode == "navcrowd")    return RunNavCrowd(argc > 2 ? std::atoi(argv[2]) : 300, argc > 3 ? std::atoi(argv[3]) : 300);
+    if (mode == "navcrowdshard") return RunNavCrowdShard(argc > 2 ? std::atoi(argv[2]) : 5000, argc > 3 ? std::atoi(argv[3]) : 10, argc > 4 ? std::atoi(argv[4]) : 200);
+    if (mode == "projtest")    return RunProjTest();
+    if (mode == "racetest")    return RunRaceTest();
+    if (mode == "navtest")     return RunNavTest();
+    // combattest: deterministic P-combat-1 hitscan unit test (no sockets/GPU)
+    if (mode == "combattest") return RunCombatTest();
+    if (mode == "matchtest")  return RunMatchTest();
+    if (mode == "selftest") { // aggregate CI gate: all deterministic unit tests must pass
+        int rc = RunCombatTest() | RunMatchTest() | RunProjTest() | RunRaceTest() | RunNavTest() | RunCrowdTest();
+        std::printf("[selftest] overall -> %s\n", rc == 0 ? "PASS" : "FAIL");
+        return rc;
+    }
     // shard [totalEntities] [cellsPerAxis] [ticks]  e.g.  WairldServer shard 20000 4 300
     if (mode == "shard") return RunShard(argc > 2 ? std::atoi(argv[2]) : 20000,
                                          argc > 3 ? std::atoi(argv[3]) : 4,
@@ -1781,6 +3265,30 @@ int main(int argc, char** argv) {
     // serverpred / clientpred: predict+reconcile demo (port 7778)
     if (mode == "serverpred") return RunServerPred(argc > 2 ? std::atoi(argv[2]) : 12);
     if (mode == "clientpred") return RunClientPred(argc > 2 ? argv[2] : "127.0.0.1", argc > 3 ? std::atoi(argv[3]) : 10);
+    if (mode == "firebot")    return RunFirebot(argc > 2 ? argv[2] : "127.0.0.1");
+    // raceserver [durSec=20] [port=7779] -- port param added for P-race-groundwork (default kept backward
+    // compatible: a bare "raceserver" or "raceserver <durSec>" invocation still works, just binds :7779
+    // instead of the old hardcoded PRED_PORT :7778).
+    if (mode == "raceserver") return RunRaceServer(argc > 2 ? std::atoi(argv[2]) : 20, argc > 3 ? (uint16_t)std::atoi(argv[3]) : 7779);
+    if (mode == "racebot")    return RunRaceBot(argc > 2 ? argv[2] : "127.0.0.1");
+    // vehbot <host> <port> <vehId> [charId=999001] [--observe] [--seconds N=30]
+    if (mode == "vehbot") {
+        if (argc < 5) { std::printf("usage: vehbot <host> <port> <vehId> [charId=999001] [--observe] [--seconds N=30]\n"); return 1; }
+        const char* vhost = argv[2];
+        uint16_t vport = (uint16_t)std::atoi(argv[3]);
+        uint32_t vehId = (uint32_t)std::atoi(argv[4]);
+        uint32_t charId = 999001;
+        bool observe = false;
+        int seconds = 30;
+        int ai = 5;
+        if (ai < argc && std::string(argv[ai]).rfind("--", 0) != 0) { charId = (uint32_t)std::strtoul(argv[ai], nullptr, 10); ++ai; }
+        for (; ai < argc; ++ai) {
+            std::string a = argv[ai];
+            if (a == "--observe") observe = true;
+            else if (a == "--seconds" && ai + 1 < argc) seconds = std::atoi(argv[++ai]);
+        }
+        return RunVehBot(vhost, vport, vehId, charId, observe, seconds);
+    }
 #ifdef WAIRLD_USE_GNS
     // serverpredgns / clientpredgns: predict+reconcile over GameNetworkingSockets (port 7778)
     if (mode == "serverpredgns") return RunServerPredGns(argc > 2 ? std::atoi(argv[2]) : 12);
