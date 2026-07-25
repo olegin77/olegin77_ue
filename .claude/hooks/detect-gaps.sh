@@ -33,6 +33,11 @@ if [ -d "src" ]; then
   fi
 fi
 
+# Check for a real UE project (this workspace: UE project context doc, master status, or any .uproject)
+if [ -f ".agents/ue-project-context.md" ] || [ -f "PROJECT_STATUS.md" ] || ls */*.uproject >/dev/null 2>&1; then
+  FRESH_PROJECT=false
+fi
+
 if [ "$FRESH_PROJECT" = true ]; then
   echo ""
   echo "🚀 NEW PROJECT: No engine configured, no game concept, no source code."

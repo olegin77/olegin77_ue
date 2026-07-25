@@ -1,6 +1,6 @@
 ---
 name: ue-networking-replication
-description: "Use this skill when working on multiplayer networking, replication, RPC calls, net role logic, server/client authority, prediction, or synchronizing game state. Also use when the user mentions 'DOREPLIFETIME', 'dedicated server', 'replicated', or 'net role'. See references/replication-patterns.md for common patterns and references/rpc-decision-guide.md for RPC type selection. For GAS networking, see ue-gameplay-abilities."
+description: "Use this skill when working on multiplayer networking, replication, RPC calls, net role logic, server/client authority, prediction, or synchronizing game state. Also use when the user mentions 'DOREPLIFETIME', 'dedicated server', 'replicated', 'net role', 'relay', 'AOI', 'sharding', 'client prediction', 'reconciliation', 'WairldServer', 'WairldNet', 'MMOKit', 'репликация', 'сервер', 'лаг', 'синхронизация'. See references/replication-patterns.md for common patterns and references/rpc-decision-guide.md for RPC type selection. For GAS networking, see ue-gameplay-abilities."
 metadata:
   version: 1.0.0
 ---

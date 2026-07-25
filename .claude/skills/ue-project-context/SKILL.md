@@ -1,6 +1,6 @@
 ---
 name: ue-project-context
-description: "When the user wants to create or update their Unreal Engine project context document. Use when the user says 'project context,' 'set up context,' 'UE context,' 'configure project,' or wants to avoid repeating their project setup across UE development tasks. Creates `.agents/ue-project-context.md` that all other UE skills reference. See related skills footer for skills that depend on this context."
+description: "Use ONLY when the user explicitly asks to create or update the `.agents/ue-project-context.md` document itself — e.g. 'update project context', 'set up UE context', 'regenerate the context doc'. In this repo that file already EXISTS, so do not fire for ordinary project work. Creates `.agents/ue-project-context.md` that all other UE skills reference. See related skills footer for skills that depend on this context."
 metadata:
   version: 1.0.0
 ---

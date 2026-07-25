@@ -1,0 +1,38 @@
+{
+  "mcpServers": {
+    "unreal": {
+      "disabled": true,
+      "_note": "LEGACY chongdashu unreal-mcp bridge (TCP 55557), superseded by the native 5.8 MCP (unreal_native_58, HTTP :8000). Disabled 2026-07-15 per studio audit (_studio_upgrade/STUDIO_AUDIT.md). The UnrealMCP plugin is now Enabled:false in the .uproject (LittleWerse.uproject lines 101-104, verified 2026-07-25), so this whole entry is dead config and may be deleted - if you delete it, also drop the matching sentence in CLAUDE.md's MCP section. The unreal-mcp venv is still on disk, so never set disabled=false here.",
+      "command": "D:\\Unreal_claude\\unreal-mcp\\Python\\.venv\\Scripts\\python.exe",
+      "args": ["D:\\Unreal_claude\\unreal-mcp\\Python\\unreal_mcp_server.py"],
+      "env": {
+        "UNREAL_HOST": "127.0.0.1",
+        "UNREAL_PORT": "55557"
+      }
+    },
+    "unreal_native_58": {
+      "type": "http",
+      "url": "http://localhost:8000/mcp"
+    },
+    "monolith": {
+      "disabled": true,
+      "_note": "UE 5.8 editor-control MCP (vendor/monolith). BUILT 2026-07-15 (vendor/_monolith_build/Package, BUILD SUCCESSFUL) but NOT installed: there is no wairld_5.8/Plugins/Monolith and no Monolith entry in LittleWerse.uproject. To activate: copy vendor/_monolith_build/Package into wairld_5.8/Plugins/Monolith, add the plugin to the .uproject, build LittleWerseEditor Win64 Development, then confirm 'Monolith MCP server listening on port 9316' in the Output Log (filter LogMonolith) and set disabled=false. Transport is direct HTTP (UE FHttpServerModule) - the url below is correct as-is; monolith_proxy.exe is only needed for stdio-only clients. The listener binds all interfaces - firewall inbound TCP 9316 on an untrusted LAN. See vendor/monolith/NOTE_WAIRLD_5.8.md.",
+      "type": "http",
+      "url": "http://localhost:9316/mcp"
+    },
+    "meshy": {
+      "disabled": true,
+      "_note": "Meshy AI 3D-gen MCP (vendor/meshy-mcp-server, @meshy-ai/meshy-mcp-server). DISABLED until a MESHY_API_KEY is supplied. See vendor/meshy-mcp-server/NOTE_WAIRLD.md. To activate: put a real msy_ key in the MESHY_API_KEY environment variable - NOT inline, this file is git-tracked; Claude Code expands ${MESHY_API_KEY} - and set disabled=false. On Windows npx must be wrapped with cmd /c.",
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "@meshy-ai/meshy-mcp-server"],
+      "env": {
+        "MESHY_API_KEY": "${MESHY_API_KEY}"
+      }
+    },
+    "blender": {
+      "_note": "Blender 5.1.2 MCP (vendor/blender-mcp, mcp-blender). Connects to the blender_mcp_addon socket on port 9876. Requires Blender running with the 'MCP Server Addon' enabled and its server started. Installed via vendor/blender-mcp/.venv.",
+      "command": "D:\\Unreal_claude\\vendor\\blender-mcp\\.venv\\Scripts\\mcp-blender.exe",
+      "args": ["--port", "9876"]
+    }
+  }
+}

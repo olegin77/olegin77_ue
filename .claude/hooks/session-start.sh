@@ -19,18 +19,12 @@ if [ -n "$BRANCH" ]; then
     done
 fi
 
-# Current sprint (find most recent sprint file)
-LATEST_SPRINT=$(ls -t production/sprints/sprint-*.md 2>/dev/null | head -1)
-if [ -n "$LATEST_SPRINT" ]; then
-    echo ""
-    echo "Active sprint: $(basename "$LATEST_SPRINT" .md)"
-fi
-
-# Current milestone
-LATEST_MILESTONE=$(ls -t production/milestones/*.md 2>/dev/null | head -1)
-if [ -n "$LATEST_MILESTONE" ]; then
-    echo "Active milestone: $(basename "$LATEST_MILESTONE" .md)"
-fi
+# Handoff docs to read first (see .claude/CLAUDE.md)
+echo ""
+echo "Handoff docs:"
+for f in PROJECT_STATUS.md CURRENT_STATE.md NEXT_SESSION_TODO.md $(ls -t SESSION_END_TODO_*.md 2>/dev/null | head -1); do
+    [ -f "$f" ] && echo "  $f (modified $(date -r "$f" +%Y-%m-%d 2>/dev/null))"
+done
 
 # Open bug count
 BUG_COUNT=0

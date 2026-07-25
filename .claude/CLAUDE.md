@@ -12,12 +12,20 @@ automation / verification model and is specialized for UE C++ MMO development.
 > built & measured. Continue on the studio (delegate to role agents + `ue-*` skills).
 
 ## TL;DR for any task
-1. Identify the discipline → delegate to the matching **agent** (`.claude/agents/`).
-2. Pull the relevant **skill** (`.claude/skills/`) for UE-accurate patterns.
-3. Make the change, then **verify** (build / test) before declaring done.
-4. Control the live editor through the **`unreal` MCP** server (`http://localhost:8000/mcp`).
+0. **ALWAYS invoke the `wairld-studio-tools` skill FIRST** for ANY task touching the UE 5.8 editor, MCP,
+   MapForOleg/any map, assets/blueprints, builds, or VRAM/perf. It holds the proven launch/MCP/migration steps —
+   don't improvise editor work (improvising cost a wasted night of modal-hangs + self-kills).
+1. **ORCHESTRATE:** delegate heavy/iterative work (MCP enumeration, build-fix loops, plugin migration, file audits)
+   to **subagents (Agent tool)** that write the deliverable to a file + return a short summary — keeps main context clean.
+2. Identify the discipline → delegate to the matching **agent** (`.claude/agents/`); pull the relevant `ue-*` **skill**.
+3. Make the change, then **verify** (build / test, check the log) before declaring done — never fire-and-forget.
+4. Drive the live editor via MCP **direct-HTTP** (`mcp.ps1` → `http://localhost:8000/mcp`). The native 5.8 MCP does NOT
+   auto-start: launch the editor with `-ExecCmds="ModelContextProtocol.StartServer" -unattended`. See `wairld-studio-tools` §2–3.
 
-## Studio roster (`.claude/agents/`) — 39 roles
+> **CURRENT FOLDERS:** `wairld` = foundation (READ-ONLY, эталон — now the ONLY remaining historical reference copy) · `wairld_5.8` = the one and only working project.
+> 5.6→5.8 migration COMPLETE (history: `MIGRATION_PLAN_5.6_to_5.8.md`, `AUDIT_5.6_FULL.md`); `wairld_5.6` deleted 2026-07-24. NEVER modify/delete `wairld`.
+
+## Studio roster (`.claude/agents/`) — 41 roles
 - **Programming:** `lead-programmer`, `engine-programmer`, `gameplay-programmer`,
   `network-programmer`, `tools-programmer`, `ui-programmer`, `ai-programmer`
 - **UE specialists:** `unreal-specialist`, `ue-replication-specialist`, `ue-gas-specialist`,
@@ -30,11 +38,12 @@ automation / verification model and is specialized for UE C++ MMO development.
   `release-manager`, `analytics-engineer`
 - **Narrative / ops:** `narrative-director`, `writer`, `localization-lead`,
   `community-manager`, `accessibility-specialist`, `prototyper`
+- **WAIRLD ops:** `3d-asset-artist` (AI→UE 3D asset pipeline), `ue-mcp-operator` (live-editor MCP driver)
 
 Invoke via the Agent tool, e.g. delegate replication work to `network-programmer` +
 `ue-replication-specialist`.
 
-## Skills (`.claude/skills/`) — 27 audited UE skills
+## Skills (`.claude/skills/`) — 30 audited UE skills
 Cover: `ue-cpp-foundations`, `ue-gameplay-framework`, `ue-networking-replication`,
 `ue-gameplay-abilities` (GAS), `ue-character-movement`, `ue-ui-umg-slate`,
 `ue-materials-rendering`, `ue-animation-system`, `ue-ai-navigation`, `ue-mass-entity`,
@@ -44,16 +53,19 @@ Cover: `ue-cpp-foundations`, `ue-gameplay-framework`, `ue-networking-replication
 Every skill is audited against UE source for API accuracy and reads `.agents/ue-project-context.md`.
 
 ## MCP — driving the editor
-- Native Epic **Unreal MCP** plugin → `http://localhost:8000/mcp` (auto-starts with the editor).
-- Registered as MCP server **`unreal`** in Claude Code.
+- Native Epic **Unreal MCP** plugin → `http://localhost:8000/mcp`. Does NOT reliably auto-start —
+  launch the editor with `-ExecCmds="ModelContextProtocol.StartServer" -unattended`.
+- Registered as MCP server **`unreal_native_58`** in Claude Code (legacy `unreal` entry = old
+  chongdashu bridge, disabled in `.mcp.json`).
 - Discover tools on demand: `list_toolsets` → `describe_toolset` → `call_tool`.
 - If the editor is closed the server is down — launch it (see project context).
 
 ## Verification stages (hooks, `.claude/hooks/`)
-- **SessionStart:** studio init + gap detection.
-- **PreToolUse(Bash):** guards risky git commands before they run.
-- **PostToolUse(Write|Edit):** asset / change validation.
-- **Subagent + compact + stop:** logging and state preservation.
+- **SessionStart:** studio init (`session-start.sh`, prints branch + recent commits + handoff-doc freshness);
+  on `source=compact` also re-reads session state (`post-compact.sh`). `detect-gaps.sh` is on disk but UNWIRED.
+- **PreToolUse(Bash|PowerShell):** guards risky git commit/push before they run.
+- **PostToolUse(Write|Edit):** asset / change validation + skill-file change validation.
+- **SubagentStop + PreCompact + SessionEnd + Notification:** logging, state preservation, Windows toasts.
 - Permissions in `settings.json` allow common read-only + UE build commands and deny
   destructive ones (`rm -rf`, force-push, hard reset, `.env` reads).
 

@@ -16,7 +16,7 @@ else
 fi
 
 # Only process git push commands
-if ! echo "$COMMAND" | grep -qE '^git[[:space:]]+push'; then
+if ! echo "$COMMAND" | grep -qE '(^|[;&|][[:space:]]*)git[[:space:]]+push'; then
     exit 0
 fi
 

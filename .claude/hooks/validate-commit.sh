@@ -16,7 +16,7 @@ else
 fi
 
 # Only process git commit commands
-if ! echo "$COMMAND" | grep -qE '^git[[:space:]]+commit'; then
+if ! echo "$COMMAND" | grep -qE '(^|[;&|][[:space:]]*)git[[:space:]]+commit'; then
     exit 0
 fi
 

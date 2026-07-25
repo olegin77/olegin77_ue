@@ -16,7 +16,9 @@
 - Assume **server authority**. Validate on the server; never trust client input.
 - Replicate via `GetLifetimeReplicatedProps` + `DOREPLIFETIME`; use RPCs with correct
   `Server`/`Client`/`Multicast` + reliability. See skill `ue-networking-replication`.
-- Split client/dedicated-server concerns; respect `MMOKitClient` / `MMOKitServer` targets.
+- Split client/dedicated-server concerns. `MMOKitClient` still builds, but **`MMOKitServer` CANNOT be built**
+  on the binary/launcher UE 5.8 at `D:/Games/UE_5.8` ("Server targets are not currently supported from this
+  engine distribution") — production authority is the custom C++ `WairldServer`.
 
 ## Build discipline
 - After C++ changes, build `LittleWerseEditor Win64 Development` and treat a red build as not done.

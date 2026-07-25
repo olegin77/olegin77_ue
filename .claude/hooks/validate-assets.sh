@@ -4,7 +4,7 @@
 #
 # Exit behavior:
 #   exit 0 = success or advisory warnings only (non-blocking)
-#   exit 1 = blocking error (build-breaking issues: invalid JSON, missing required fields)
+#   exit 2 = error fed back to Claude (build-breaking issues: invalid JSON, missing required fields)
 #
 # Input schema (PostToolUse for Write/Edit):
 # { "tool_name": "Write", "tool_input": { "file_path": "assets/data/foo.json", "content": "..." } }
@@ -28,7 +28,7 @@ fi
 
 FILENAME=$(basename "$FILE_PATH")
 WARNINGS=""   # Style/convention issues -- exit 0 with advisory message
-ERRORS=""     # Build-breaking issues -- exit 1 to block the operation
+ERRORS=""     # Build-breaking issues -- exit 2 to report the problem back to Claude
 
 # ADVISORY: Check naming convention (lowercase with underscores only)
 # Naming issues are style violations -- warn but do not block
@@ -66,7 +66,7 @@ fi
 # Report errors and block if any build-breaking issues found
 if [ -n "$ERRORS" ]; then
     echo -e "=== Asset Validation: ERRORS (Blocking) ===$ERRORS\n===========================================\nFix these errors before proceeding." >&2
-    exit 1
+    exit 2
 fi
 
 exit 0
